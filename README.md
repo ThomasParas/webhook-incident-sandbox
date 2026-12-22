@@ -108,3 +108,7 @@ Refusals, cut-off answers and unparseable answers count as failures. Network, lo
 ### The mock provider is a simulation
 
 The mock provider diagnoses incidents by rules, using only the prompt text, then adds seeded mistakes. `v1_naive` gets more of them than `v2_grounded`. Its scores show that the harness works. They say nothing about a real model or about which prompt is better.
+
+## License
+
+[MIT](LICENSE)
