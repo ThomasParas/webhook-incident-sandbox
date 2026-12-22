@@ -141,6 +141,14 @@ export interface TriageResponse {
   cost_usd: number | null;
 }
 
+export type Tier = "standard" | "hard";
+
+export interface TierInfo {
+  tier: Tier;
+  cases: number;
+  dataset_hash: string;
+}
+
 export interface EvalSummary {
   total_cases: number;
   graded_cases: number;
@@ -172,6 +180,8 @@ export interface EvalRunInfo {
   judge: boolean;
   status: "running" | "completed" | "budget_stopped" | "failed";
   dataset_hash: string;
+  /** null when the dataset has changed since the run */
+  tier: Tier | null;
   case_count: number;
   completed_cases: number;
   max_cost_usd: number | null;
@@ -246,6 +256,7 @@ export interface EvalRequest {
   provider: string;
   model?: string;
   prompt_version: string;
+  tier: Tier;
   judge?: boolean;
   max_cost_usd?: number;
 }
@@ -317,9 +328,10 @@ export const api = {
   triageOptions: () => request<TriageOptions>("/triage/options"),
   triage: (id: string, body: { provider: string; model?: string; prompt_version: string }) =>
     post<TriageResponse>(`/runs/${id}/triage`, body),
+  evalTiers: () => request<TierInfo[]>("/evals/tiers"),
   estimate: (body: EvalRequest) =>
     request<CostEstimate>(`/evals/estimate${query({
-      provider: body.provider, model: body.model, prompt_version: body.prompt_version, judge: body.judge,
+      provider: body.provider, model: body.model, prompt_version: body.prompt_version, judge: body.judge, tier: body.tier,
     })}`),
   startEval: (body: EvalRequest) => post<EvalRunInfo>("/evals/runs", body),
   evalRuns: () => request<EvalRunInfo[]>("/evals/runs"),

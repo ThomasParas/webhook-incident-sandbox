@@ -1,6 +1,7 @@
 """Shared vocabulary: fault types, remediation actions, noise levels and ground truth."""
 
 from enum import StrEnum
+from typing import Final, Literal
 
 from pydantic import BaseModel
 
@@ -20,7 +21,9 @@ class FaultType(StrEnum):
     BENIGN_NOISE = "benign_noise_false_alarm"
 
 
-UNKNOWN_FAULT = "unknown"
+UNKNOWN_FAULT: Final = "unknown"
+# What an answer can be. "unknown" is right when the cause is real but is none of the above.
+FaultLabel = FaultType | Literal["unknown"]
 
 
 class NoiseLevel(StrEnum):
@@ -69,7 +72,7 @@ class Action(StrEnum):
 class GroundTruth(BaseModel):
     """What the simulator knows to be true about a run. Never shown to the LLM."""
 
-    fault_type: FaultType
+    fault_type: FaultLabel
     root_cause_summary: str
     critical_request_ids: list[str]
     affected_entity_ids: list[str]

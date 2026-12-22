@@ -191,7 +191,7 @@ def to_markdown(meta: dict[str, Any], summary: Summary, records: Sequence[CaseRe
                   "These numbers test the harness and do not measure any real model.", ""]
     lines += [
         f"- Status: {meta['status']}",
-        f"- Dataset: {meta['dataset_hash']} ({summary.total_cases} cases run)",
+        f"- Dataset: {meta.get('tier') or 'older version'}, {meta['dataset_hash']} ({summary.total_cases} cases run)",
         f"- Provider errors, left out of the scores: {summary.errored_cases}",
         f"- Tokens: {summary.input_tokens:,} in, {summary.output_tokens:,} out", "",
         "| Metric | Value |", "|---|---:|",

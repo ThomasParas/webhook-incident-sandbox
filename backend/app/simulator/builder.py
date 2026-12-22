@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
 
-from app.domain import Action, FaultType, GroundTruth, NoiseLevel
+from app.domain import Action, FaultLabel, FaultType, GroundTruth, NoiseLevel
 from app.simulator.receiver import (
     SIGNATURE_HEADER,
     Delivery,
@@ -91,7 +91,7 @@ class TruthDraft:
 
 @dataclass
 class SimulatedRun:
-    fault_type: FaultType
+    fault_type: FaultLabel
     seed: int
     noise: NoiseLevel
     started_at: datetime
@@ -341,7 +341,7 @@ def _noise(sim: Sim, rng: random.Random, level: NoiseLevel, *, allow_502: bool) 
 
 
 def finish(
-    sim: Sim, draft: TruthDraft, fault: FaultType, seed: int, noise: NoiseLevel, noise_rng: random.Random
+    sim: Sim, draft: TruthDraft, fault: FaultLabel, seed: int, noise: NoiseLevel, noise_rng: random.Random
 ) -> SimulatedRun:
     # benign_noise_false_alarm is defined by a *single* recovered 502, so noise must not add more.
     _noise(sim, noise_rng, noise, allow_502=fault is not FaultType.BENIGN_NOISE)
