@@ -48,7 +48,7 @@ class Summary(BaseModel):
     judge_score: float | None
     latency_p50_ms: float
     latency_p95_ms: float
-    total_cost_usd: float | None  # None if any call used a model with no known price
+    total_cost_usd: float | None  # None if any call has an unknown cost
     input_tokens: int
     output_tokens: int
     confusion: dict[str, dict[str, int]]  # truth -> predicted -> count

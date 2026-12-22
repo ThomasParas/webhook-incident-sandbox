@@ -71,7 +71,7 @@ Copy `.env.example` to `.env`, add a key, and restart. Compose and the CLI both 
 
 Claude Opus 5.6 requires 30-day data retention on your Anthropic account. If its safety system declines a request, the API may answer with a fallback model.
 
-Paid evals need a cost cap. Before each case, the runner checks that the worst-case cost still fits under the cap and stops if it does not. A model with no known price is refused. Set `LLM_PRICE_INPUT_PER_MTOK` and `LLM_PRICE_OUTPUT_PER_MTOK` to use one. Built-in prices are in `backend/app/llm/pricing.py`; check them against your provider before relying on the cap.
+Paid evals need a cost cap. Before each case, the runner checks that the worst-case cost still fits under the cap and stops if it does not. A call that fails in a way that may still be billed, such as a timeout, is not retried. Its cost is reported as unknown and counts toward the cap at its maximum. A model with no known price is refused. Set `LLM_PRICE_INPUT_PER_MTOK` and `LLM_PRICE_OUTPUT_PER_MTOK` to use one. Built-in prices are in `backend/app/llm/pricing.py`; check them against your provider before relying on the cap.
 
 ## Evals from the command line
 

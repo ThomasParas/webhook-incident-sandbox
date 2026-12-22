@@ -3,10 +3,12 @@
 import asyncio
 import logging
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from functools import lru_cache
 
-from sqlalchemy import text, update
+from sqlalchemy import func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.pool import NullPool
 
 from app.config import get_settings
 from app.models import Base, EvalRun
@@ -45,11 +47,26 @@ async def init_db(attempts: int = 15) -> None:
             await asyncio.sleep(1)
 
 
+@asynccontextmanager
+async def eval_run_lock(run_id: str) -> AsyncIterator[None]:
+    """Held while a process executes an eval run. Postgres drops it if that process dies, so a run still
+    marked 'running' with no lock has been abandoned."""
+    # A connection of its own, so long evals do not use up the pool. Closing it releases the lock.
+    engine = create_async_engine(get_settings().database_url, poolclass=NullPool)
+    async with engine.connect() as conn:
+        await conn.execute(select(func.pg_advisory_lock(func.hashtextextended(run_id, 0))))
+        await conn.commit()
+        yield
+
+
 async def fail_interrupted_evals() -> None:
-    """Eval runs execute inside the API process, so any still 'running' at startup are dead."""
+    """Mark abandoned eval runs as failed. Runs that another process, such as the CLI, is still executing
+    are left alone."""
     async with get_sessionmaker()() as session:
-        await session.execute(
-            update(EvalRun).where(EvalRun.status == "running")
-            .values(status="failed", error="Interrupted by an API restart.")
-        )
+        for run_id in list(await session.scalars(select(EvalRun.id).where(EvalRun.status == "running"))):
+            if await session.scalar(select(func.pg_try_advisory_xact_lock(func.hashtextextended(run_id, 0)))):
+                await session.execute(
+                    update(EvalRun).where(EvalRun.id == run_id, EvalRun.status == "running")
+                    .values(status="failed", error="Interrupted by an API restart.")
+                )
         await session.commit()

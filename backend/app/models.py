@@ -163,6 +163,6 @@ class EvalCaseResult(Base):
     latency_ms: Mapped[float]
     input_tokens: Mapped[int]
     output_tokens: Mapped[int]
-    cost_usd: Mapped[float | None]  # None means the model has no known price
+    cost_usd: Mapped[float | None]  # None means the cost is unknown
 
     run: Mapped[EvalRun] = relationship(back_populates="cases")

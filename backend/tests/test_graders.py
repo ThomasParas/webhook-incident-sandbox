@@ -208,14 +208,14 @@ class FakeProvider:
     name, paid = "fake", True
 
     def __init__(self, model: str = "claude-opus-5-6", *, cost: float = 0.10, text: str = "",
-                 incomplete: str | None = None, fail: bool = False) -> None:
+                 incomplete: str | None = None, fail: ProviderError | None = None) -> None:
         self.model, self.cost, self.text = model, cost, text
         self.incomplete, self.fail, self.calls = incomplete, fail, 0
 
     async def complete(self, request: LLMRequest) -> LLMResponse:
         self.calls += 1
         if self.fail:
-            raise ProviderError("connection refused")
+            raise self.fail
         return LLMResponse(text=self.text, model=self.model, input_tokens=1, output_tokens=1, latency_ms=1,
                            cost_usd=self.cost, incomplete_reason=self.incomplete)
 
@@ -241,8 +241,35 @@ async def test_refusal_is_a_billed_failure_but_an_outage_is_not_graded() -> None
     [refused] = [r async for r in evaluate([case], FakeProvider(incomplete="refusal"), "v1_naive", max_cost_usd=5)]
     assert refused.grade is not None and not refused.passed and refused.cost_usd == 0.10
     assert refused.error and "refusal" in refused.error
-    [down] = [r async for r in evaluate([case], FakeProvider(fail=True), "v1_naive", max_cost_usd=5)]
-    assert down.grade is None and down.error == "connection refused"
+    refused_connection = FakeProvider(fail=ProviderError("connection refused", may_have_billed=False))
+    [down] = [r async for r in evaluate([case], refused_connection, "v1_naive", max_cost_usd=5)]
+    assert down.grade is None and down.error == "connection refused" and down.cost_usd == 0
+
+
+async def test_failed_calls_that_may_have_been_billed_count_against_the_cap() -> None:
+    provider, records = FakeProvider(fail=ProviderError("timed out", may_have_billed=True)), []
+    with pytest.raises(BudgetExceeded, match="unknown cost"):
+        async for r in evaluate(build_dataset(), provider, "v1_naive", max_cost_usd=1.0):
+            records.append(r)
+    ceiling = estimate_cost("anthropic", provider.model, "v1_naive", limit=1).worst_case_usd
+    assert ceiling and 1 <= provider.calls <= 1.0 / ceiling + 1
+    assert [r.cost_usd for r in records] == [None] * provider.calls
+    assert summarize(records).total_cost_usd is None
+
+
+async def test_a_judge_call_of_unknown_cost_makes_the_case_cost_unknown() -> None:
+    class JudgeTimesOut(MockProvider):
+        paid = True
+
+        async def complete(self, request: LLMRequest) -> LLMResponse:
+            if request.schema_name == "judge_verdict":
+                raise ProviderError("timed out", may_have_billed=True)
+            return (await super().complete(request)).model_copy(update={"cost_usd": 0.10})
+
+    [case, *_] = build_dataset()
+    provider = JudgeTimesOut(model="claude-opus-5-6")
+    [record] = [r async for r in evaluate([case], provider, "v2_grounded", judge=True, max_cost_usd=5)]
+    assert record.grade is not None and record.cost_usd is None
 
 
 async def test_judge_returns_nothing_for_an_unreadable_verdict() -> None:

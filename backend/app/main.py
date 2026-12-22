@@ -3,9 +3,11 @@
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
 
 from app.config import get_settings
 from app.db import fail_interrupted_evals, get_engine, init_db
@@ -26,6 +28,14 @@ app.add_middleware(CORSMiddleware, allow_origins=get_settings().cors_origins, al
                    allow_headers=["*"])
 for module in (scenarios, traces, dlq, triage, evals):
     app.include_router(module.router)
+
+
+@app.exception_handler(DBAPIError)
+async def reject_unstorable_text(_: Request, exc: DBAPIError) -> JSONResponse:
+    """Postgres text cannot hold a null character. Handled here so that every input is covered."""
+    if getattr(exc.orig, "sqlstate", None) != "22021":  # character_not_in_repertoire
+        raise exc
+    return JSONResponse({"detail": "Text cannot contain a null character."}, status_code=422)
 
 
 @app.get("/api/health", tags=["health"])

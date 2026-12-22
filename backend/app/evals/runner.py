@@ -18,6 +18,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.config import get_settings
+from app.db import eval_run_lock
 from app.evals.dataset import EvalCase, build_dataset, dataset_hash
 from app.evals.graders import grade, judge_summary
 from app.evals.report import CaseRecord, Summary, summarize, to_markdown
@@ -85,6 +86,10 @@ def estimate_cost(provider: str, model: str | None, prompt: str, *, judge: bool 
                         projected_usd=projected, worst_case_usd=worst)
 
 
+def _failed_call_cost(provider: LLMProvider, exc: ProviderError) -> float | None:
+    return None if provider.paid and exc.may_have_billed else 0.0
+
+
 async def _run_case(case: EvalCase, request: LLMRequest, provider: LLMProvider, judge: bool) -> CaseRecord:
     truth = case.run.ground_truth
     common: dict[str, Any] = {
@@ -96,7 +101,8 @@ async def _run_case(case: EvalCase, request: LLMRequest, provider: LLMProvider, 
         result = await run_triage(provider, request)
     except ProviderError as exc:
         return CaseRecord(**common, passed=False, grade=None, output=None, raw_response="", error=str(exc),
-                          latency_ms=0, input_tokens=0, output_tokens=0, cost_usd=0.0)
+                          latency_ms=0, input_tokens=0, output_tokens=0,
+                          cost_usd=_failed_call_cost(provider, exc))
     response, output = result.response, result.parsed.output
     graded = grade(result.parsed, truth, {e.request_id for e in case.run.events})
     cost, tokens_in, tokens_out = response.cost_usd, response.input_tokens, response.output_tokens
@@ -106,6 +112,8 @@ async def _run_case(case: EvalCase, request: LLMRequest, provider: LLMProvider, 
             verdict, judged = await judge_summary(provider, output.root_cause_summary, truth)
         except ProviderError as exc:
             error = f"judge failed: {exc}"
+            if _failed_call_cost(provider, exc) is None:
+                cost = None
         else:
             cost = None if cost is None or judged.cost_usd is None else cost + judged.cost_usd
             tokens_in, tokens_out = tokens_in + judged.input_tokens, tokens_out + judged.output_tokens
@@ -119,22 +127,27 @@ async def _run_case(case: EvalCase, request: LLMRequest, provider: LLMProvider, 
 async def evaluate(cases: Sequence[EvalCase], provider: LLMProvider, prompt: str, *, judge: bool = False,
                    max_cost_usd: float | None = None) -> AsyncIterator[CaseRecord]:
     """Yield one graded record per case, in order and one at a time, so the cap is checked against
-    real spend before every call."""
+    real spend before every case. A case of unknown cost counts as the most it could have cost."""
     if provider.paid and max_cost_usd is None:
         raise ValueError("A paid provider needs a cost cap.")
-    spent = 0.0
+    spent, unknown_costs = 0.0, 0
     for case in cases:
         request = _request(case, prompt)
+        ceiling: float | None = 0.0
         if provider.paid and max_cost_usd is not None:
             ceiling = _case_ceiling(provider.model, request, judge)
             if ceiling is None:
                 raise ValueError(f"No known price for {provider.model}, so a cost cap cannot be enforced. "
                                  "Set LLM_PRICE_INPUT_PER_MTOK and LLM_PRICE_OUTPUT_PER_MTOK.")
             if spent + ceiling > max_cost_usd:
-                raise BudgetExceeded(f"Stopped at ${spent:.4f}: the next case could cost up to ${ceiling:.4f}, "
+                note = f", counting {unknown_costs} of unknown cost at their maximum" if unknown_costs else ""
+                raise BudgetExceeded(f"Stopped at ${spent:.4f}{note}: the next case could cost up to ${ceiling:.4f}, "
                                      f"which would pass the ${max_cost_usd:.2f} cap.")
         record = await _run_case(case, request, provider, judge)
-        spent += record.cost_usd or 0.0
+        if record.cost_usd is None:
+            spent, unknown_costs = spent + (ceiling or 0.0), unknown_costs + 1
+        else:
+            spent += record.cost_usd
         yield record
 
 
@@ -151,8 +164,11 @@ async def execute_eval_run(sessions: async_sessionmaker[AsyncSession], run_id: s
                            *, limit: int | None = None) -> list[CaseRecord]:
     """Run the suite for an existing row. Each case is saved as it finishes, so partial results survive."""
     records: list[CaseRecord] = []
-    async with sessions() as session:
+    async with eval_run_lock(run_id), sessions() as session:
         run = await session.get_one(EvalRun, run_id)
+        # An API that started after the row was created but before the lock was held has marked it failed.
+        run.status, run.error = "running", None
+        await session.commit()
         try:
             async for record in evaluate(build_dataset()[:limit], provider, run.prompt_version,
                                          judge=run.judge, max_cost_usd=run.max_cost_usd):

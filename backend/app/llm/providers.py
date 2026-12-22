@@ -1,6 +1,8 @@
 """Real LLM providers and the provider factory. SDKs are imported only when a provider is used."""
 
+import asyncio
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -17,6 +19,30 @@ FALLBACK_MODELS = {
     "claude-fable-5-2", "claude-fable-5-1", "claude-opus-5-6", "claude-opus-5-5", "claude-opus-5",
     "claude-sonnet-5-6", "claude-sonnet-5-5",
 }
+
+# Waits before the second and third attempt after a 429, unless the reply says how long to wait.
+RATE_LIMIT_WAITS_S = (1.0, 4.0)
+LONGEST_WAIT_S = 30.0
+
+
+async def _retry_rate_limits[T](send: Callable[[], Awaitable[T]]) -> T:
+    """Replaces the SDKs' own retries, which also repeat timeouts and server errors. Those attempts may be
+    billed without ever being reported, which would break the cost cap."""
+    for wait_s in RATE_LIMIT_WAITS_S:
+        try:
+            return await send()
+        except Exception as exc:
+            error: Any = exc  # both SDKs' status errors carry `status_code` and `response`
+            if getattr(error, "status_code", None) != 429:
+                raise
+            asked = error.response.headers.get("retry-after", "")
+            await asyncio.sleep(min(float(asked), LONGEST_WAIT_S) if asked.isdecimal() else wait_s)
+    return await send()
+
+
+def _never_connected(exc: Exception) -> bool:
+    # By name, because the SDKs choose which HTTP library raises these.
+    return type(exc.__cause__).__name__ in {"ConnectError", "ConnectTimeout"}
 
 
 @dataclass
@@ -42,20 +68,24 @@ class AnthropicProvider:
             output_config["effort"] = "medium"
         started = time.perf_counter()
         try:
-            async with anthropic.AsyncAnthropic(api_key=self.api_key, timeout=self.timeout_s) as client:
-                message = await client.beta.messages.create(
+            async with anthropic.AsyncAnthropic(
+                api_key=self.api_key, timeout=self.timeout_s, max_retries=0
+            ) as client:
+                message = await _retry_rate_limits(lambda: client.beta.messages.create(
                     model=self.model, max_tokens=self.max_tokens, system=request.system,
                     messages=[{"role": "user", "content": request.user}],
                     output_config=output_config, **extra,
-                )
+                ))
         except anthropic.AuthenticationError as exc:
-            raise ProviderError("Anthropic rejected the API key.") from exc
+            raise ProviderError("Anthropic rejected the API key.", may_have_billed=False) from exc
         except anthropic.RateLimitError as exc:
-            raise ProviderError("Anthropic rate limit reached.") from exc
+            raise ProviderError("Anthropic rate limit reached.", may_have_billed=False) from exc
         except anthropic.APIStatusError as exc:
-            raise ProviderError(f"Anthropic returned {exc.status_code}: {exc.message}") from exc
+            raise ProviderError(f"Anthropic returned {exc.status_code}: {exc.message}",
+                                may_have_billed=exc.status_code >= 500) from exc
         except anthropic.APIConnectionError as exc:
-            raise ProviderError(f"Could not reach Anthropic: {exc}") from exc
+            raise ProviderError(f"Could not reach Anthropic: {exc}",
+                                may_have_billed=not _never_connected(exc)) from exc
         text = next((b.text for b in reversed(message.content) if b.type == "text"), "")
         return _response(
             text, str(message.model), message.usage.input_tokens, message.usage.output_tokens, started,
@@ -80,26 +110,28 @@ class OpenAIProvider:
         started = time.perf_counter()
         try:
             async with openai.AsyncOpenAI(
-                api_key=self.api_key, base_url=self.base_url, timeout=self.timeout_s
+                api_key=self.api_key, base_url=self.base_url, timeout=self.timeout_s, max_retries=0
             ) as client:
-                completion = await client.chat.completions.create(
+                completion = await _retry_rate_limits(lambda: client.chat.completions.create(
                     model=self.model, max_completion_tokens=self.max_tokens,
                     messages=[{"role": "system", "content": request.system},
                               {"role": "user", "content": request.user}],
                     response_format={"type": "json_schema", "json_schema": {
                         "name": request.schema_name, "strict": True, "schema": request.json_schema}},
-                )
+                ))
         except openai.APIStatusError as exc:
-            raise ProviderError(f"{self.name} returned {exc.status_code}: {exc.message}") from exc
+            raise ProviderError(f"{self.name} returned {exc.status_code}: {exc.message}",
+                                may_have_billed=exc.status_code >= 500) from exc
         except openai.APIConnectionError as exc:
-            raise ProviderError(f"Could not reach {self.name}: {exc}") from exc
+            raise ProviderError(f"Could not reach {self.name}: {exc}",
+                                may_have_billed=not _never_connected(exc)) from exc
         choice = completion.choices[0]
         text = choice.message.content or ""
         finished = choice.finish_reason == "stop" and text != ""
         usage = completion.usage
         return _response(
-            text, completion.model, usage.prompt_tokens if usage else 0,
-            usage.completion_tokens if usage else 0, started, priced_as=self.model,
+            text, completion.model, usage.prompt_tokens if usage else None,
+            usage.completion_tokens if usage else None, started, priced_as=self.model,
             incomplete=None if finished else (choice.message.refusal or str(choice.finish_reason)),
         )
 
@@ -138,16 +170,18 @@ class OllamaProvider:
 
 
 def _response(
-    text: str, model: str, input_tokens: int, output_tokens: int, started: float, *, priced_as: str,
-    incomplete: str | None,
+    text: str, model: str, input_tokens: int | None, output_tokens: int | None, started: float, *,
+    priced_as: str, incomplete: str | None,
 ) -> LLMResponse:
     # A fallback model bills at its own rate. Otherwise the reply may name a dated snapshot of the
     # requested model, which is priced as the model we asked for.
     billed = model if price_for(model) else priced_as
+    # Without usage the cost is unknown, not zero.
+    cost = None if input_tokens is None or output_tokens is None else cost_usd(billed, input_tokens, output_tokens)
     return LLMResponse(
-        text="" if incomplete else text, model=model, input_tokens=input_tokens, output_tokens=output_tokens,
+        text="" if incomplete else text, model=model, input_tokens=input_tokens or 0, output_tokens=output_tokens or 0,
         latency_ms=(time.perf_counter() - started) * 1000, incomplete_reason=incomplete,
-        cost_usd=cost_usd(billed, input_tokens, output_tokens),
+        cost_usd=cost,
     )
 
 

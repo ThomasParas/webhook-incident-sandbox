@@ -75,6 +75,21 @@ async def test_trace_search(client: httpx.AsyncClient) -> None:
     assert (await client.get(base, params={"status_class": 9})).status_code == 422
 
 
+async def test_null_characters_are_rejected_not_a_crash(client: httpx.AsyncClient) -> None:
+    """Postgres text cannot hold them, so the database refuses the query."""
+    run = await inject(client)
+    base = f"/api/runs/{run['id']}"
+    responses = [
+        await client.get(f"{base}/events", params={"q": "a\x00b"}),
+        await client.get(f"{base}/events", params={"entity": "\x00"}),
+        await client.get(f"{base}/events/%00"),
+        await client.get("/api/runs/%00"),
+        await client.post("/api/evals/runs", json={"model": "\x00"}),
+    ]
+    assert [r.status_code for r in responses] == [422] * 5
+    assert "null character" in responses[0].json()["detail"]
+
+
 async def test_trace_detail(client: httpx.AsyncClient) -> None:
     run = await inject(client)
     failed = (await client.get(f"/api/runs/{run['id']}/events", params={"status": 504})).json()[0]
@@ -183,3 +198,36 @@ async def test_interrupted_evals_are_marked_failed(client: httpx.AsyncClient) ->
     await fail_interrupted_evals()
     stored = (await client.get(f"/api/evals/runs/{run.id}")).json()
     assert stored["status"] == "failed" and "restart" in stored["error"]
+
+
+@pytest.mark.parametrize("restart_before_call", [0, 3])
+async def test_an_api_restart_leaves_evals_in_other_processes_alone(
+    client: httpx.AsyncClient, restart_before_call: int
+) -> None:
+    """The CLI stores its runs in the same table. 0 is a restart just before the first case."""
+    from app.db import fail_interrupted_evals, get_sessionmaker
+    from app.evals.runner import create_eval_run, execute_eval_run
+    from app.llm.base import LLMRequest, LLMResponse
+    from app.llm.mock import MockProvider
+
+    during: list[str] = []
+
+    class RestartsMidRun(MockProvider):
+        calls = 0
+
+        async def complete(self, request: LLMRequest) -> LLMResponse:
+            self.calls += 1
+            if self.calls == restart_before_call:
+                await fail_interrupted_evals()
+            during.append((await client.get(f"/api/evals/runs/{run.id}")).json()["status"])
+            return await super().complete(request)
+
+    provider = RestartsMidRun()
+    async with get_sessionmaker()() as s:
+        run = await create_eval_run(s, provider, "v1_naive", judge=False, max_cost_usd=None, case_count=5)
+    if restart_before_call == 0:
+        await fail_interrupted_evals()
+    await execute_eval_run(get_sessionmaker(), run.id, provider, limit=5)
+    stored = (await client.get(f"/api/evals/runs/{run.id}")).json()
+    assert during == ["running"] * 5
+    assert (stored["status"], stored["error"], stored["completed_cases"]) == ("completed", None, 5)

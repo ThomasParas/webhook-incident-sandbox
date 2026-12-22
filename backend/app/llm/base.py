@@ -45,7 +45,7 @@ class LLMResponse(BaseModel):
     input_tokens: int
     output_tokens: int
     latency_ms: float
-    cost_usd: float | None  # None when the model has no known price
+    cost_usd: float | None  # None when the price or the token usage is unknown
     # Set when the model stopped without finishing an answer (refusal, truncation, schema failure).
     # `text` is then empty. The call was still billed and is graded as a failed answer.
     incomplete_reason: str | None = None
@@ -53,6 +53,11 @@ class LLMResponse(BaseModel):
 
 class ProviderError(Exception):
     """The call itself failed (network, auth, rate limit), so there is no model answer to grade."""
+
+    def __init__(self, message: str, *, may_have_billed: bool = True) -> None:
+        super().__init__(message)
+        # True unless the request was certainly turned away before any model work.
+        self.may_have_billed = may_have_billed
 
 
 class LLMProvider(Protocol):
