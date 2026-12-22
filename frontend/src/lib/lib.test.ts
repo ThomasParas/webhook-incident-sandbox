@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { ApiError, api, type EvalRunInfo, type EventRow } from "../api/client";
 import { barWidth } from "../components/Barcode";
-import { defaultPair } from "../pages/EvalDashboard";
+import { defaultPair, pickRun } from "../pages/EvalDashboard";
 import { comparable, toFilter } from "../pages/TraceInspector";
 import { diffJson } from "./diff";
 import { humanize, metricDelta, metricValue, plural, statusTone, usd } from "./format";
@@ -78,6 +78,18 @@ describe("defaultPair", () => {
     expect(defaultPair([run("2", "v1"), run("1", "v2")])).toEqual({ a: "2", b: "1" });
     expect(defaultPair([run("1", "v1")])).toEqual({ a: undefined, b: "1" });
     expect(defaultPair([])).toEqual({ a: undefined, b: undefined });
+  });
+
+  const on = (id: string, dataset_hash: string, prompt_version = "v2") => ({ ...run(id, prompt_version), dataset_hash });
+  it("never pairs runs on different datasets", () => {
+    expect(defaultPair([on("3", "hard"), on("2", "std", "v1"), on("1", "std")])).toEqual({ a: undefined, b: "3" });
+    expect(defaultPair([on("3", "hard"), on("2", "std"), on("1", "hard", "v1")])).toEqual({ a: "1", b: "3" });
+  });
+  it("replaces the other side when a run from another dataset is picked", () => {
+    const runs = [on("4", "hard"), on("3", "hard", "v1"), on("2", "std"), on("1", "std", "v1")];
+    expect(pickRun(runs, { a: "1", b: "2" }, "b", "1")).toEqual({ a: "1", b: "1" });
+    expect(pickRun(runs, { a: "1", b: "2" }, "b", "4")).toEqual({ a: "3", b: "4" });
+    expect(pickRun(runs.slice(1), { a: "1", b: "2" }, "a", "3")).toEqual({ a: "3", b: undefined });
   });
 });
 

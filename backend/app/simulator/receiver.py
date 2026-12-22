@@ -36,6 +36,8 @@ class ReceiverConfig(BaseModel):
     quota_per_batch: int | None = None
     # The timezone bug: the daily window opens this many hours after UTC midnight.
     window_offset_hours: int | None = None
+    # A cause that is still present and that the rules above do not model. Every delivery fails with it.
+    still_failing: str | None = None
 
 
 @dataclass(frozen=True)
@@ -87,6 +89,8 @@ def _reject(reason: str, detail: str) -> Verdict:
 
 def deliver(delivery: Delivery, config: ReceiverConfig, batch: ReplayBatch) -> Verdict:
     """Decide the fate of one delivery and record its effects in `batch`."""
+    if config.still_failing is not None:
+        return _reject("still_failing", config.still_failing)
     if config.quota_per_batch is not None and batch.accepted >= config.quota_per_batch:
         return _reject("rate_limited", f"Upstream accepts {config.quota_per_batch} deliveries per window.")
     if config.oauth_token_expired:

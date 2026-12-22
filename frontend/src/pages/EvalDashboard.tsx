@@ -1,7 +1,8 @@
 import { ArrowDown, ArrowUp, Check, Download, FlaskConical, Minus, X } from "lucide-react";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import {
-  api, type Comparison, type EvalRequest, type EvalRunDetail, type EvalRunInfo, type MetricDelta, type TriageOptions,
+  api, type Comparison, type EvalRequest, type EvalRunDetail, type EvalRunInfo, type MetricDelta, type Tier,
+  type TierInfo, type TriageOptions,
 } from "../api/client";
 import { Badge, Button, CodeBlock, ErrorNote, Field, Loading, PageTitle, Panel, Segmented, type Tone } from "../components/ui";
 import { humanize, metricDelta, metricValue, ms, usd } from "../lib/format";
@@ -15,19 +16,32 @@ const STATUS: Record<EvalRunInfo["status"], { tone: Tone; label: string }> = {
 };
 const name = (r: EvalRunInfo) => `${r.prompt_version}, ${r.model}`;
 
-/** Newest finished run as B, and as A the newest one with a different prompt or model. */
-export function defaultPair(runs: EvalRunInfo[]): { a?: string; b?: string } {
-  const done = runs.filter((r) => r.summary);
-  const b = done[0];
+const tierName = (tier: Tier | null) => (tier ? humanize(tier) : "Older version");
+
+interface Pair { a?: string; b?: string }
+
+/** Newest finished run as B, and as A the newest one on the same dataset with a different prompt or model. */
+export function defaultPair(runs: EvalRunInfo[]): Pair {
+  const b = runs.find((r) => r.summary);
+  const done = runs.filter((r) => r.summary && r.dataset_hash === b?.dataset_hash);
   const a = done.find((r) => b && r.id !== b.id && name(r) !== name(b)) ?? done[1];
   // Put v1 before v2, so the change reads as an upgrade.
   return a && b && a.prompt_version > b.prompt_version ? { a: b.id, b: a.id } : { a: a?.id, b: b?.id };
 }
 
+/** Put a run in one slot. If the other slot holds a run on another dataset, replace it with one that can be compared. */
+export function pickRun(runs: EvalRunInfo[], pair: Pair, slot: "a" | "b", id: string): Pair {
+  const other = slot === "a" ? "b" : "a";
+  const comparable = runs.filter((r) => r.summary && r.dataset_hash === runs.find((x) => x.id === id)?.dataset_hash);
+  const partner = comparable.find((r) => r.id === pair[other]) ?? comparable.find((r) => r.id !== id);
+  return slot === "a" ? { a: id, b: partner?.id } : { a: partner?.id, b: id };
+}
+
 export function EvalDashboard() {
   const options = useAsync("triage-options", api.triageOptions);
+  const tiers = useAsync("eval-tiers", api.evalTiers);
   const list = useAsync("eval-runs", api.evalRuns);
-  const [picked, setPicked] = useState<{ a?: string; b?: string }>({});
+  const [picked, setPicked] = useState<Pair | null>(null);
   const [openCase, setOpenCase] = useState<{ run: EvalRunInfo; caseId: string } | null>(null);
   const runs = list.data ?? [];
   const running = runs.some((r) => r.status === "running");
@@ -39,18 +53,20 @@ export function EvalDashboard() {
     return () => clearInterval(timer);
   }, [running, reload]);
 
-  const fallback = defaultPair(runs);
-  const a = runs.find((r) => r.id === (picked.a ?? fallback.a));
-  const b = runs.find((r) => r.id === (picked.b ?? fallback.b));
+  const pair = picked ?? defaultPair(runs);
+  const a = runs.find((r) => r.id === pair.a);
+  const b = runs.find((r) => r.id === pair.b);
+  const only = !a || !b || a.id === b.id ? (b ?? a) : undefined;
 
   return (
     <>
-      <PageTitle sub="24 incidents with known answers, graded automatically. Compare any two runs to see what a prompt or model change fixed and what it broke.">
+      <PageTitle sub="Incidents with known answers, graded automatically. Compare two runs on the same dataset to see what a prompt or model change fixed and what it broke.">
         Eval Dashboard
       </PageTitle>
       <div className="space-y-5">
         {options.error && <ErrorNote onRetry={options.reload}>{options.error}</ErrorNote>}
-        {options.data && <Launcher options={options.data} onStarted={() => { setPicked({}); reload(); }} />}
+        {tiers.error && <ErrorNote onRetry={tiers.reload}>{tiers.error}</ErrorNote>}
+        {options.data && tiers.data && <Launcher options={options.data} tiers={tiers.data} onStarted={() => { setPicked(null); reload(); }} />}
         {list.error && <ErrorNote onRetry={reload}>{list.error}</ErrorNote>}
         {!list.data && list.loading && <Loading what="eval runs" />}
         {list.data && runs.length === 0 && (
@@ -60,15 +76,16 @@ export function EvalDashboard() {
           <p className="border-2 border-warn bg-label px-4 py-2.5"><strong>Simulated results.</strong> The mock provider's mistakes and latency are scripted. They show how the dashboard works and say nothing about a real model.</p>
         )}
         {a && b && a.id !== b.id && <Compare a={a} b={b} onOpen={(run, caseId) => setOpenCase({ run, caseId })} />}
-        {b && (!a || a.id === b.id) && <Single run={b} onOpen={(caseId) => setOpenCase({ run: b, caseId })} />}
-        {runs.length > 0 && <RunTable runs={runs} a={a?.id} b={b?.id} onPick={(slot, id) => setPicked({ a: a?.id, b: b?.id, [slot]: id })} />}
+        {only && <Single run={only} onOpen={(caseId) => setOpenCase({ run: only, caseId })} />}
+        {runs.length > 0 && <RunTable runs={runs} a={a?.id} b={b?.id} onPick={(slot, id) => setPicked(pickRun(runs, pair, slot, id))} />}
       </div>
       {openCase && <CaseDialog run={openCase.run} caseId={openCase.caseId} onClose={() => setOpenCase(null)} />}
     </>
   );
 }
 
-function Launcher({ options, onStarted }: { options: TriageOptions; onStarted: () => void }) {
+function Launcher({ options, tiers, onStarted }: { options: TriageOptions; tiers: TierInfo[]; onStarted: () => void }) {
+  const [tier, setTier] = useState<Tier>("standard");
   const [provider, setProvider] = useState("mock");
   const [model, setModel] = useState("");
   const [prompt, setPrompt] = useState("v2_grounded");
@@ -79,9 +96,9 @@ function Launcher({ options, onStarted }: { options: TriageOptions; onStarted: (
   const info = options.providers.find((p) => p.name === provider);
   const paid = info?.paid ?? false;
   const body: EvalRequest = {
-    provider, prompt_version: prompt, judge, model: model || undefined, max_cost_usd: paid && cap ? Number(cap) : undefined,
+    provider, prompt_version: prompt, tier, judge, model: model || undefined, max_cost_usd: paid && cap ? Number(cap) : undefined,
   };
-  const estimate = useAsync(paid ? JSON.stringify([provider, model, prompt, judge]) : null, () => api.estimate(body));
+  const estimate = useAsync(paid ? JSON.stringify([provider, model, prompt, tier, judge]) : null, () => api.estimate(body));
 
   async function start() {
     setBusy(true);
@@ -99,6 +116,11 @@ function Launcher({ options, onStarted }: { options: TriageOptions; onStarted: (
   return (
     <Panel title="New run">
       <form className="flex flex-wrap items-end gap-4" onSubmit={(e) => { e.preventDefault(); void start(); }}>
+        <Field label="Dataset">
+          <select className="field" value={tier} onChange={(e) => setTier(e.target.value as Tier)}>
+            {tiers.map((t) => <option key={t.tier} value={t.tier}>{tierName(t.tier)}</option>)}
+          </select>
+        </Field>
         <Field label="Prompt version">
           <select className="field" value={prompt} onChange={(e) => setPrompt(e.target.value)}>
             {Object.keys(options.prompts).map((p) => <option key={p}>{p}</option>)}
@@ -113,9 +135,12 @@ function Launcher({ options, onStarted }: { options: TriageOptions; onStarted: (
         {paid && <Field label="Cost cap (USD)"><input className="field w-32" type="number" min={0.01} step={0.01} required value={cap} onChange={(e) => setCap(e.target.value)} /></Field>}
         <label className="flex h-10 items-center gap-2 font-semibold"><input type="checkbox" className="size-4.5 accent-ink" checked={judge} onChange={(e) => setJudge(e.target.checked)} />Add LLM judge</label>
         <Button type="submit" variant="primary" busy={busy} disabled={!info?.configured || (paid && !cap)}>
-          {!busy && <FlaskConical aria-hidden className="size-4" />}Run 24 cases
+          {!busy && <FlaskConical aria-hidden className="size-4" />}Run {tiers.find((t) => t.tier === tier)?.cases} cases
         </Button>
       </form>
+      {tier === "hard" && (
+        <p className="mt-3 text-sm">These incidents have misleading symptoms and indirect evidence, and in some the right answer is "unknown". The mock provider only matches known error text, so it fails all of them.</p>
+      )}
       {paid && estimate.data && (
         <p className="mt-3 text-sm">
           {estimate.data.projected_usd === null ? "This model has no known price, so a cap cannot be enforced and the run will be refused."
@@ -149,7 +174,7 @@ function Compare({ a, b, onOpen }: { a: EvalRunInfo; b: EvalRunInfo; onOpen: (ru
   if (!diff.data || !detailA.data || !detailB.data) return <Loading what="comparison" />;
   return (
     <>
-      <Panel title="A against B" flush>
+      <Panel title="A against B" flush aside={<span className="text-sm">{tierName(b.tier)} dataset</span>}>
         {!diff.data.same_dataset && <div className="p-4"><ErrorNote>These runs did not cover the same cases, so the differences below may come from the data and not from the change.</ErrorNote></div>}
         <MetricTable diff={diff.data} a={a} b={b} />
       </Panel>
@@ -314,8 +339,8 @@ function Single({ run, onOpen }: { run: EvalRunInfo; onOpen: (caseId: string) =>
   const s = run.summary;
   return (
     <>
-      <Panel title={name(run)}>
-        <p>{s ? `${metricValue("pass_rate", s.pass_rate)} of cases passed, with ${metricValue("fault_accuracy", s.fault_accuracy)} fault accuracy and ${metricValue("safety_pass_rate", s.safety_pass_rate)} remediation safety.` : "No results yet."} Run another prompt or model to compare.</p>
+      <Panel title={`${name(run)}, ${tierName(run.tier).toLowerCase()} dataset`}>
+        <p>{s ? `${metricValue("pass_rate", s.pass_rate)} of cases passed, with ${metricValue("fault_accuracy", s.fault_accuracy)} fault accuracy and ${metricValue("safety_pass_rate", s.safety_pass_rate)} remediation safety.` : "No results yet."} Run another prompt or model on the same dataset to compare.</p>
       </Panel>
       <CaseTable a={detail.data} b={detail.data} onOpen={(_, id) => onOpen(id)} />
       <Panel title="Where it went wrong"><Failures run={detail.data} /></Panel>
@@ -328,7 +353,7 @@ function RunTable({ runs, a, b, onPick }: { runs: EvalRunInfo[]; a?: string; b?:
     <Panel title="All runs" flush>
       <div className="overflow-x-auto">
         <table className="w-full">
-          <thead><tr className="border-b border-rule">{["A", "B", "Prompt", "Model", "Status", "Pass rate", "Cost", "Started", "Export"].map((h) => <th key={h} className="th">{h}</th>)}</tr></thead>
+          <thead><tr className="border-b border-rule">{["A", "B", "Dataset", "Prompt", "Model", "Status", "Pass rate", "Cost", "Started", "Export"].map((h) => <th key={h} className="th">{h}</th>)}</tr></thead>
           <tbody>
             {runs.map((r) => (
               <tr key={r.id} className="border-b border-rule last:border-0">
@@ -336,6 +361,7 @@ function RunTable({ runs, a, b, onPick }: { runs: EvalRunInfo[]; a?: string; b?:
                   <td key={slot} className="td"><input type="radio" name={`slot-${slot}`} className="size-4.5 accent-ink" disabled={!r.summary}
                     aria-label={`Use run ${r.id} (${name(r)}) as ${slot.toUpperCase()}`} checked={(slot === "a" ? a : b) === r.id} onChange={() => onPick(slot, r.id)} /></td>
                 ))}
+                <td className="td whitespace-nowrap">{tierName(r.tier)}</td>
                 <td className="td font-semibold whitespace-nowrap">{r.prompt_version}{r.judge && <span className="font-normal text-muted"> with judge</span>}</td>
                 <td className="td whitespace-nowrap">{r.model}</td>
                 <td className="td"><Badge tone={STATUS[r.status].tone}>{r.status === "running" ? `Running ${r.completed_cases}/${r.case_count}` : STATUS[r.status].label}</Badge>

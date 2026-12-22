@@ -9,7 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import func, select
 
 from app.db import get_sessionmaker
-from app.evals.dataset import build_dataset
+from app.evals.dataset import TIERS, Tier, build_dataset, dataset_hash, tier_of
 from app.evals.report import CaseRecord, Comparison, Summary, compare, failure_reasons, to_markdown
 from app.evals.runner import CostEstimate, create_eval_run, estimate_cost, execute_eval_run, export_json
 from app.llm.providers import ProviderNotConfigured, get_provider
@@ -27,8 +27,15 @@ class EvalRequest(BaseModel):
     provider: str = "mock"
     model: str | None = None
     prompt_version: str = "v2_grounded"
+    tier: Tier = "standard"
     judge: bool = False
     max_cost_usd: float | None = Field(default=None, gt=0)
+
+
+class TierInfo(BaseModel):
+    tier: Tier
+    cases: int
+    dataset_hash: str
 
 
 class EvalRunInfo(BaseModel):
@@ -39,6 +46,7 @@ class EvalRunInfo(BaseModel):
     judge: bool
     status: str
     dataset_hash: str
+    tier: Tier | None  # None when the dataset has changed since the run
     case_count: int
     completed_cases: int
     max_cost_usd: float | None
@@ -77,7 +85,8 @@ def _record(case: EvalCaseResult) -> CaseRecord:
 def _info(run: EvalRun, completed: int) -> EvalRunInfo:
     return EvalRunInfo(
         id=run.id, provider=run.provider, model=run.model, prompt_version=run.prompt_version, judge=run.judge,
-        status=run.status, dataset_hash=run.dataset_hash, case_count=run.case_count, completed_cases=completed,
+        status=run.status, dataset_hash=run.dataset_hash, tier=tier_of(run.dataset_hash),
+        case_count=run.case_count, completed_cases=completed,
         max_cost_usd=run.max_cost_usd, summary=Summary.model_validate(run.summary) if run.summary else None,
         error=run.error, created_at=run.created_at, completed_at=run.completed_at,
     )
@@ -98,12 +107,17 @@ def _check_prompt(prompt_version: str) -> None:
         raise HTTPException(422, f"Unknown prompt version {prompt_version!r}")
 
 
+@router.get("/tiers")
+async def list_tiers() -> list[TierInfo]:
+    return [TierInfo(tier=t, cases=len(build_dataset(t)), dataset_hash=dataset_hash(t)) for t in TIERS]
+
+
 @router.get("/estimate")
 async def estimate(provider: str = "mock", prompt_version: str = "v2_grounded", model: str | None = None,
-                   judge: bool = False) -> CostEstimate:
+                   judge: bool = False, tier: Tier = "standard") -> CostEstimate:
     _check_prompt(prompt_version)
     try:
-        return estimate_cost(provider, model, prompt_version, judge=judge)
+        return estimate_cost(provider, model, prompt_version, judge=judge, tier=tier)
     except ProviderNotConfigured as exc:
         raise HTTPException(422, str(exc)) from exc
 
@@ -118,11 +132,12 @@ async def start_eval(body: EvalRequest, session: Session) -> EvalRunInfo:
     if provider.paid:
         if body.max_cost_usd is None:
             raise HTTPException(422, f"{body.provider} bills your API key, so max_cost_usd is required.")
-        if estimate_cost(body.provider, body.model, body.prompt_version).worst_case_usd is None:
+        if estimate_cost(body.provider, body.model, body.prompt_version, tier=body.tier).worst_case_usd is None:
             raise HTTPException(422, f"No known price for {provider.model}, so a cost cap cannot be enforced. "
                                      "Set LLM_PRICE_INPUT_PER_MTOK and LLM_PRICE_OUTPUT_PER_MTOK.")
     run = await create_eval_run(session, provider, body.prompt_version, judge=body.judge,
-                                max_cost_usd=body.max_cost_usd, case_count=len(build_dataset()))
+                                max_cost_usd=body.max_cost_usd, case_count=len(build_dataset(body.tier)),
+                                tier=body.tier)
     task = asyncio.create_task(execute_eval_run(get_sessionmaker(), run.id, provider))
     _tasks.add(task)
     task.add_done_callback(_tasks.discard)
@@ -148,10 +163,13 @@ async def compare_runs(a: str, b: str, session: Session) -> Comparison:
     run_b, cases_b = await _load(session, b)
     if not run_a.summary or not run_b.summary:
         raise HTTPException(409, "Both runs need results before they can be compared.")
+    if run_a.dataset_hash != run_b.dataset_hash:
+        names = " and ".join(tier_of(r.dataset_hash) or "an older version" for r in (run_a, run_b))
+        raise HTTPException(409, f"These runs used different datasets ({names}), so their scores cannot be compared.")
     return compare(
         Summary.model_validate(run_a.summary), Summary.model_validate(run_b.summary),
         {c.case_id: c.passed for c in cases_a}, {c.case_id: c.passed for c in cases_b},
-        same_dataset=run_a.dataset_hash == run_b.dataset_hash and len(cases_a) == len(cases_b),
+        same_dataset=len(cases_a) == len(cases_b),  # a run that stopped early covers fewer cases
     )
 
 
@@ -190,7 +208,7 @@ async def export_run(run_id: str, session: Session, format: Literal["md", "json"
         raise HTTPException(409, "This run has no results to export.")
     summary = Summary.model_validate(run.summary)
     meta = {"run_id": run.id, "provider": run.provider, "model": run.model, "prompt_version": run.prompt_version,
-            "dataset_hash": run.dataset_hash, "status": run.status}
+            "tier": tier_of(run.dataset_hash), "dataset_hash": run.dataset_hash, "status": run.status}
     if format == "json":
         content, media_type = export_json(meta, summary, cases), "application/json"
     else:

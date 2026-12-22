@@ -1,0 +1,696 @@
+{
+ "dataset_hash": "a172bcb0f596",
+ "prompt_version": "v2_grounded",
+ "answers": {
+  "hard-duplicate-slow-reply-low": {
+   "fault_type": "duplicate_webhook_no_idempotency",
+   "confidence": 0.97,
+   "root_cause_summary": "loyalty-receiver took longer than the dispatcher's 10 s limit on evt_ot44h0oxb5, so the dispatcher aborted the delivery, but the receiver still added the points. The retry of the same event added them again. Customer cus_2278 got 57 points twice for ord_2639.",
+   "cited_request_ids": [
+    "req_015",
+    "req_018",
+    "req_021"
+   ],
+   "affected_entity_ids": [
+    "ord_2639",
+    "cus_2278"
+   ],
+   "recommended_actions": [
+    "enable_idempotency_dedup: record the event ID (or order ID) with the points entry and skip an event that was already applied"
+   ],
+   "replay_safe": false,
+   "reasoning": "req_021 shows two 57-point entries for ord_2639, at 09:31:11 (while req_015 was being aborted) and 09:31:50 (req_018), and 474 + 57 + 57 = 588. Considered downstream_timeout_cascade because the receiver is slow (10000 ms and 9120 ms), but only one event is involved and the lasting damage is the repeated side effect. The dead-letter item has mutations_already_applied 1, so a replay would add the points a third time. The extra 57 points need a manual correction; no listed action covers it, since no money was charged. The report-exporter 429s waited for Retry-After and recovered."
+  },
+  "hard-duplicate-redelivery-medium": {
+   "fault_type": "duplicate_webhook_no_idempotency",
+   "confidence": 0.95,
+   "root_cause_summary": "The refund.approved event evt_xr5cpt6qgu took 34 seconds to process, longer than the refunds queue's 30 second visibility timeout. The event was redelivered at 08:32:53 while the first attempt was still running, and the worker did not deduplicate it, so inv_9993 was refunded twice (16734 cents against 8367 approved).",
+   "cited_request_ids": [
+    "req_017",
+    "req_020",
+    "req_035",
+    "req_036"
+   ],
+   "affected_entity_ids": [
+    "inv_9993"
+   ],
+   "recommended_actions": [
+    "enable_idempotency_dedup: deduplicate refund-worker on event ID so a redelivery cannot create a second refund; also raise the visibility timeout above the longest processing time and have finance recover the extra refund rf_af6363"
+   ],
+   "replay_safe": true,
+   "reasoning": "The same event ID produced two different refund IDs, rf_ad1581 and rf_af6363, and the invoice shows both. I considered downstream_timeout_cascade because slow processing triggered the redelivery, but only one event was slow, no caller failed, and the lasting harm is the repeated side effect. I left out refund_duplicate_charge because the duplicate here is a refund, not a charge, and another refund would make it worse. The crm-sync 401s refreshed and recovered at once. The dead-letter queue is empty, so replay is trivially safe."
+  },
+  "hard-order-stale-overwrite-high": {
+   "fault_type": "out_of_order_events",
+   "confidence": 0.93,
+   "root_cause_summary": "Two price.changed events for sku_1657 were delivered in reverse order. Revision 18 (2490 cents) arrived at 15:42:13 and the older revision 17 (1990 cents) arrived at 15:42:19. The catalog receiver stored both without comparing revisions, so the older price overwrote the newer one and the storefront shows 1990 instead of 2490.",
+   "cited_request_ids": [
+    "req_017",
+    "req_020",
+    "req_049",
+    "req_074"
+   ],
+   "affected_entity_ids": [
+    "sku_1657"
+   ],
+   "recommended_actions": [
+    "enforce_event_ordering: have catalog-receiver reject any price event whose revision is lower than the stored one, then resync sku_1657 to revision 18"
+   ],
+   "replay_safe": true,
+   "reasoning": "occurred_at and revision both show that revision 17 happened first but was delivered second. The catalog serves revision 17 at 15:45:10 while the pricing source of truth holds revision 18 at 15:47:00. I considered duplicate_webhook_no_idempotency, but the two events have different IDs, revisions and prices. The definition speaks of an event arriving before one it depends on; here it is a newer revision arriving before the older one, which is still an ordering fault. The margin report 504s and tracking 502s recovered on retry. The dead-letter queue is empty, so replay is trivially safe."
+  },
+  "hard-order-early-payment-low": {
+   "fault_type": "out_of_order_events",
+   "confidence": 0.97,
+   "root_cause_summary": "invoice.payment_captured (sequence 4) for inv_9795 reached ledger-receiver before invoice.finalized (sequence 3). The invoice was still a draft, so both payment deliveries were refused with 409 and the event went to the dead-letter queue. The finalized event arrived 33 s after the last attempt.",
+   "cited_request_ids": [
+    "req_007",
+    "req_008",
+    "req_009"
+   ],
+   "affected_entity_ids": [
+    "inv_9795",
+    "ord_5782"
+   ],
+   "recommended_actions": [
+    "enforce_event_ordering: hold or requeue an event until the earlier sequence for the same invoice has been processed",
+    "replay_with_idempotency_keys: replay evt_kld4suhnf2 now that inv_9795 is open"
+   ],
+   "replay_safe": true,
+   "reasoning": "The finalized event occurred at 17:22:30, before the payment at 17:22:38, but was delivered at 17:23:24, after it. The 409s name the draft state as the reason. req_009 moved the invoice to open, so the missing dependency is now in place; the only queue item is well formed and has 0 mutations applied, so its replay should succeed once. The address-api 422s (req_011, req_012) are a user leaving out a postcode, corrected in req_014, not schema drift."
+  },
+  "hard-token-valid-until-medium": {
+   "fault_type": "oauth_token_expired",
+   "confidence": 0.92,
+   "root_cause_summary": "The customs-worker access token was valid until 13:43:10 and was not renewed. Every customs declaration from 13:43:16 on was refused with 403 access_denied using the same credentials.",
+   "cited_request_ids": [
+    "req_003",
+    "req_026",
+    "req_028",
+    "req_030",
+    "req_033"
+   ],
+   "affected_entity_ids": [
+    "shp_2608",
+    "shp_8286",
+    "shp_9918",
+    "shp_5386"
+   ],
+   "recommended_actions": [
+    "refresh_oauth_token: get a new customs-auth token for customs-worker",
+    "add_proactive_token_refresh: renew the token before valid_until",
+    "replay_with_idempotency_keys: after the refresh is confirmed, resend the four refused declarations"
+   ],
+   "replay_safe": false,
+   "reasoning": "req_003 issued a token with valid_until 13:43:10. Declarations succeeded up to 13:42:51 and all four after expiry failed. No later token request or successful declaration appears, so the cause has not cleared and a replay now would fail again. The status is 403 rather than the usual 401, so I considered unknown (a revoked permission), but the failures start within seconds of expiry with unchanged credentials. Also considered webhook_signature_mismatch because of the secret rotation in req_012, but that is for the returns endpoint and the receiver confirmed it."
+  },
+  "hard-token-reissued-late-high": {
+   "fault_type": "oauth_token_expired",
+   "confidence": 0.95,
+   "root_cause_summary": "The erp-connector token issued at 10:53:40 had expires_in 200, so it expired at 10:57:00. The connector did not refresh it, and three order exports failed with 401 from 10:57:07 until a new token was issued at 11:00:00.",
+   "cited_request_ids": [
+    "req_006",
+    "req_048",
+    "req_057",
+    "req_064",
+    "req_075"
+   ],
+   "affected_entity_ids": [
+    "ord_8655",
+    "ord_2550",
+    "ord_3747"
+   ],
+   "recommended_actions": [
+    "add_proactive_token_refresh: refresh before the 200 second lifetime ends and on the first 401",
+    "refresh_oauth_token: make sure a valid token is in place at replay time, because the current one expires at 11:03:20",
+    "replay_with_idempotency_keys: replay the three failed order exports now that authentication works again"
+   ],
+   "replay_safe": true,
+   "reasoning": "Exports succeeded until 10:55:56 and all calls after the computed expiry returned 401. After the new token (req_075), exports at 11:00:04 and 11:00:46 succeeded, so the cause has cleared. All three dead-letter items are well formed with no mutations applied. I considered benign_noise_false_alarm because service recovered, but three exports remain unprocessed in the dead-letter queue. The one caveat on replay_safe is that the new token also lasts only 200 seconds and expires shortly after the log ends. The report-exporter 429s respected Retry-After and recovered."
+  },
+  "hard-quota-not-named-low": {
+   "fault_type": "rate_limit_storm_429",
+   "confidence": 0.96,
+   "root_cause_summary": "address-checker used up the geo-api allowance of 60 calls per minute and kept retrying with a 0 ms delay. geo-api reports the exhausted quota as 503 over_allowance instead of 429. The retries pushed usage from 61 to 72, four address checks went to the dead-letter queue, and a checkout delivery-zone call was refused on the same allowance.",
+   "cited_request_ids": [
+    "req_009",
+    "req_010",
+    "req_011",
+    "req_012",
+    "req_013",
+    "req_014",
+    "req_015",
+    "req_016",
+    "req_017",
+    "req_018",
+    "req_019",
+    "req_020",
+    "req_021",
+    "req_022"
+   ],
+   "affected_entity_ids": [
+    "shp_4109",
+    "shp_4562",
+    "shp_8216",
+    "shp_1523",
+    "ord_7176"
+   ],
+   "recommended_actions": [
+    "honor_retry_after_backoff: replace the 0 ms retry with exponential backoff that waits for the next quota window, and treat over_allowance as a rate limit",
+    "throttle_client_requests: keep address-checker under 60 calls per minute so it cannot use up the allowance that checkout shares"
+   ],
+   "replay_safe": false,
+   "reasoning": "req_009 shows X-RateLimit-Remaining 0, and every later geo-api call fails with over_allowance and a rising used_this_minute. The client logs 'trying again in 0ms' and each shipment is tried three times in about 1.2 s. Considered downstream_timeout_cascade because the status is 503, but the refusals take 4-9 ms and name the quota, so nothing is slow. The crm-sync 401s (req_026 to req_030) are unrelated and recovered. All queue items have 0 mutations applied, but no geo-api call succeeds after the storm, so the log does not show that the cause has cleared, and the client still has no backoff."
+  },
+  "hard-quota-soft-refusal-medium": {
+   "fault_type": "rate_limit_storm_429",
+   "confidence": 0.9,
+   "root_cause_summary": "price-pusher exceeded the marketplace quota (412 calls in the last minute against 40 allowed) and kept retrying every 0.4 seconds although each response said the window was full and to retry in 60 seconds. The throttling was returned with status 200 and accepted false, so the price updates were never applied.",
+   "cited_request_ids": [
+    "req_009",
+    "req_010",
+    "req_011",
+    "req_012",
+    "req_013",
+    "req_014",
+    "req_015",
+    "req_016",
+    "req_017",
+    "req_018",
+    "req_019",
+    "req_020",
+    "req_030",
+    "req_033"
+   ],
+   "affected_entity_ids": [
+    "sku_3329",
+    "sku_8068",
+    "sku_7514"
+   ],
+   "recommended_actions": [
+    "honor_retry_after_backoff: treat accepted false with throttle window_full as a rate limit and wait for retry_in_s before retrying",
+    "throttle_client_requests: keep price-pusher under 40 calls per minute, then resend the three lost price updates"
+   ],
+   "replay_safe": true,
+   "reasoning": "All 12 calls were refused with throttle window_full, each SKU was tried four times within five seconds, and the usage endpoint names price-pusher as the top client at ten times the quota. sku_3329 still costs 900 rather than 1000 with no pending updates, so the update was lost. I considered partial_batch_failure because a success status hid a refusal the caller did not handle, but these are single-item calls, not batches, and the client did retry; the cause is quota excess without backoff. No literal 429 appears for this client. The margin report 504s recovered. The dead-letter queue is empty, so replay is trivially safe."
+  },
+  "hard-signature-receiver-changed-high": {
+   "fault_type": "webhook_signature_mismatch",
+   "confidence": 0.97,
+   "root_cause_summary": "At 11:55:30 deploy-bot moved ledger-receiver to webhook key vault:acme/7, while webhook-dispatcher still signs with vault:acme/6. Every invoice.paid delivery to ledger-receiver since then fails the authenticity check with 400.",
+   "cited_request_ids": [
+    "req_032",
+    "req_036",
+    "req_042",
+    "req_048",
+    "req_058",
+    "req_084"
+   ],
+   "affected_entity_ids": [
+    "inv_5987",
+    "inv_3800",
+    "inv_7879",
+    "inv_5279"
+   ],
+   "recommended_actions": [
+    "sync_webhook_secret: point the dispatcher's ledger endpoint at vault:acme/7 so both sides use the same key",
+    "support_dual_secret_rotation: accept the old and the new key during a rotation"
+   ],
+   "replay_safe": false,
+   "reasoning": "req_022 and req_027 succeed on the same endpoint before the key change, and all four deliveries after it fail with 'digest does not match body'. req_084 confirms at 12:00:10 that the dispatcher still uses vault:acme/6, with 4 recent failures. Considered schema_drift_missing_field because the status is 400 bad_request, but the payload shape and api_version did not change and the failing stage is authenticity. All queue items have 0 mutations applied, but the keys still differ at the last check, so a replay would be refused again. The crm-sync 401s and the tracking 502s recovered."
+  },
+  "hard-signature-one-node-low": {
+   "fault_type": "webhook_signature_mismatch",
+   "confidence": 0.96,
+   "root_cause_summary": "The dispatcher signs returns webhooks with key k_2026_10, but receiver node rr-2 still verifies with the old key k_2026_04. Every delivery that reaches rr-2 is refused with 401, while rr-1 accepts them.",
+   "cited_request_ids": [
+    "req_003",
+    "req_011",
+    "req_015",
+    "req_022"
+   ],
+   "affected_entity_ids": [
+    "ord_6816",
+    "ord_1594",
+    "ord_1356"
+   ],
+   "recommended_actions": [
+    "sync_webhook_secret: install k_2026_10 on node rr-2",
+    "support_dual_secret_rotation: accept the old and new keys on all nodes during a rotation",
+    "replay_with_idempotency_keys: resend the three refused returns after rr-2 is confirmed on the new key"
+   ],
+   "replay_safe": false,
+   "reasoning": "All three 401s come from node rr-2 with key k_2026_04, and all four successes come from rr-1 with k_2026_10. req_022 confirms the sender signs with k_2026_10. Considered oauth_token_expired because the error is a generic 401 unauthenticated, but the failures alternate by node and key rather than starting at an expiry time, and no token is involved. Nothing shows rr-2 being updated, so replayed events could be refused again."
+  },
+  "hard-drift-nested-total-medium": {
+   "fault_type": "schema_drift_missing_field",
+   "confidence": 0.97,
+   "root_cause_summary": "order.paid events switched from api_version 2026-03-01 to 2026-09-15, which replaces data.total_cents with a nested data.total {amount, currency}. tax-receiver still reads total_cents, gets None and crashes with a TypeError, so every order.paid event in the new version fails with 500.",
+   "cited_request_ids": [
+    "req_014",
+    "req_016",
+    "req_023",
+    "req_030"
+   ],
+   "affected_entity_ids": [
+    "ord_9689",
+    "ord_8715",
+    "ord_5778",
+    "ord_9924"
+   ],
+   "recommended_actions": [
+    "map_renamed_field: read data.total.amount (and currency) when total_cents is absent",
+    "pin_api_version: keep the tax endpoint on 2026-03-01 until the receiver supports the new shape"
+   ],
+   "replay_safe": false,
+   "reasoning": "req_009 and req_012, with the old version and total_cents, succeed on the same endpoint; all four events with the new version fail in the same way. Considered poison_pill_payload because the consumer crashes, but the payloads are valid JSON, several different events fail, and none blocks the next. All queue items have 0 mutations applied, but the log shows no fix and no later success, so a replay would fail again. The new events are in EUR, so the mapping should also check how currency is handled. The exporter 429s and the tracking 502 recovered."
+  },
+  "hard-drift-stored-as-null-high": {
+   "fault_type": "schema_drift_missing_field",
+   "confidence": 0.95,
+   "root_cause_summary": "From 09:07:11 shipment.booked events arrived with api_version 2026-10-01, in which ship_by is replaced by promised_date. planner-receiver still reads ship_by, stored null and returned 200, so three shipments have no ship date and are unscheduled.",
+   "cited_request_ids": [
+    "req_031",
+    "req_035",
+    "req_042",
+    "req_082"
+   ],
+   "affected_entity_ids": [
+    "shp_1305",
+    "shp_7018",
+    "shp_7910"
+   ],
+   "recommended_actions": [
+    "map_renamed_field: read promised_date as ship_by for api_version 2026-10-01, then correct the three shipments stored with null",
+    "pin_api_version: keep the planner webhook on 2026-03-01 until the receiver supports the new version"
+   ],
+   "replay_safe": true,
+   "reasoning": "Events with api_version 2026-03-01 carry ship_by and are stored correctly; all three with 2026-10-01 carry promised_date and are stored with ship_by null. The planner lists exactly those three as unscheduled. I considered partial_batch_failure because a 200 hid the problem, but there is no batch and the payload shape visibly changed. The margin report 504s and tracking 502s recovered on retry. The dead-letter queue is empty, so replay is trivially safe."
+  },
+  "hard-batch-short-allocation-low": {
+   "fault_type": "partial_batch_failure",
+   "confidence": 0.97,
+   "root_cause_summary": "The bulk allocation returned 200 but listed two of seven orders as not_allocated (BIN_EMPTY). allocation-worker ignored that list and marked all seven orders in the batch as allocated.",
+   "cited_request_ids": [
+    "req_004",
+    "req_005",
+    "req_018"
+   ],
+   "affected_entity_ids": [
+    "bat_7996",
+    "ord_1028",
+    "ord_8892"
+   ],
+   "recommended_actions": [
+    "parse_batch_item_errors: read not_allocated in the response before updating the batch",
+    "retry_failed_items_only: allocate only ord_1028 and ord_8892 once their bins have stock"
+   ],
+   "replay_safe": false,
+   "reasoning": "req_004 reports received 7, allocated 5. req_005 still recorded 7 orders as allocated, and req_018 shows ord_1028 as allocated with a null bin. The dead-letter item has 5 of 7 mutations already applied, so replaying the whole batch would repeat them. Considered schema_drift_missing_field because of the postcode 422s, but those were a user's form errors that were corrected in req_012."
+  },
+  "hard-batch-async-import-medium": {
+   "fault_type": "partial_batch_failure",
+   "confidence": 0.97,
+   "root_cause_summary": "Price import imp_030136 finished with status 200 but wrote only 37 of 40 rows and listed three rejected SKUs. price-worker ignored rejected_skus and published the autumn list as if all 40 rows were in, so the rejected SKUs still have the old price list.",
+   "cited_request_ids": [
+    "req_010",
+    "req_011",
+    "req_033"
+   ],
+   "affected_entity_ids": [
+    "imp_030136",
+    "sku_6130",
+    "sku_4987",
+    "sku_8553"
+   ],
+   "recommended_actions": [
+    "parse_batch_item_errors: check written against rows and read rejected_skus before publishing",
+    "retry_failed_items_only: import only sku_6130, sku_4987 and sku_8553 again after finding why they were rejected"
+   ],
+   "replay_safe": true,
+   "reasoning": "req_010 returns 200 with rows 40, written 37 and three rejected SKUs; two seconds later req_011 publishes with rows 40. req_033 shows the effect: sku_4987 is still on the summer list after autumn went live. No other type fits. The crm-sync 401s and the tracking 502 recovered, and the 422 and 404 are one-off client errors. The dead-letter queue is empty, so replay is trivially safe, but it also means that nothing will retry the three SKUs by itself."
+  },
+  "hard-timeout-slow-dependency-high": {
+   "fault_type": "downstream_timeout_cascade",
+   "confidence": 0.95,
+   "root_cause_summary": "fraud-api response time rose from 0.7 s to 6.4 s, 17.8 s and 28.9 s. payments-api waits for it synchronously, so all 40 of its workers became stuck on fraud-api and it refused four checkout payments with 503 no_free_workers.",
+   "cited_request_ids": [
+    "req_017",
+    "req_022",
+    "req_029",
+    "req_030",
+    "req_032",
+    "req_034",
+    "req_039"
+   ],
+   "affected_entity_ids": [
+    "ord_3919",
+    "ord_7426",
+    "ord_4614",
+    "ord_7870"
+   ],
+   "recommended_actions": [
+    "add_circuit_breaker: put a short timeout and a circuit breaker on the fraud-api call so a slow score cannot hold every payments worker"
+   ],
+   "replay_safe": false,
+   "reasoning": "The slow scores return 200, so the cause shows only in their duration; the 503s then state waiting_on_fraud_api 40 of 40 workers. Considered rate_limit_storm_429, but no quota is involved and checkout does not retry. No lock appears in the log, so release_db_lock is not supported. All queue items have 0 mutations applied, but there is no later fraud-api or payments-api call that shows recovery, so replay is not yet safe; replay the four payments with idempotency keys once fraud-api is fast again. ord_5090, ord_7335 and ord_8942 were scored slowly but successfully, so they are left out of the affected list. The tracking 502s and the malformed partner upload recovered and are unrelated."
+  },
+  "hard-timeout-reindex-low": {
+   "fault_type": "downstream_timeout_cascade",
+   "confidence": 0.96,
+   "root_cause_summary": "A non-concurrent reindex of the shipments table (session 771) held a lock for 171 seconds. Four shipment writes waited on it, hit the 20-second statement limit and were rolled back.",
+   "cited_request_ids": [
+    "req_005",
+    "req_006",
+    "req_008",
+    "req_010",
+    "req_011"
+   ],
+   "affected_entity_ids": [
+    "ord_3605",
+    "ord_1457",
+    "ord_5805",
+    "ord_8753"
+   ],
+   "recommended_actions": [
+    "release_db_lock: confirm session 771 no longer holds the lock, and run future reindexes concurrently or outside working hours",
+    "add_circuit_breaker: fail fast when shipments-db writes are blocked",
+    "replay_with_idempotency_keys: resend the four rolled-back shipment requests"
+   ],
+   "replay_safe": true,
+   "reasoning": "All four errors name session 771, which is the reindex in req_005 that ran from 13:20:10 to about 13:23:01. Shipment writes succeeded again at req_015 and req_016, so the lock has cleared. Every dead-letter item was rolled back with 0 mutations applied. Considered rate_limit_storm_429 because of the report-exporter 429s, but that client waited out each Retry-After and every part succeeded."
+  },
+  "hard-cursor-empty-page-medium": {
+   "fault_type": "stale_cursor_pagination",
+   "confidence": 0.95,
+   "root_cause_summary": "bi-loader received an incomplete page (rows 0, complete false, 'shard 3 is not ready') for token pt_a297c8 with status 200, and still moved on to the next token instead of fetching that page again. Load sync_2883 finished with 600 of 800 rows.",
+   "cited_request_ids": [
+    "req_016",
+    "req_018",
+    "req_020",
+    "req_021"
+   ],
+   "affected_entity_ids": [
+    "sync_2883",
+    "ord_6792",
+    "ord_4343",
+    "ord_7615"
+   ],
+   "recommended_actions": [
+    "refetch_failed_page: fetch pt_a297c8 again and load its 200 missing rows into sync_2883",
+    "checkpoint_cursor_on_success: advance the token only when the page is complete"
+   ],
+   "replay_safe": true,
+   "reasoning": "The missing 200 rows equal one page, and req_021 names three of the missing orders. Considered partial_batch_failure, because a 200 status hid a problem that the caller ignored, but what was skipped is a whole page in a token sequence, not single rejected items, so pagination is the better fit. The malformed partner upload was corrected in req_037 and the tracking 502 recovered. The dead-letter queue is empty, so replay is trivially safe, but it will not restore the missing rows."
+  },
+  "hard-cursor-checkpoint-high": {
+   "fault_type": "stale_cursor_pagination",
+   "confidence": 0.96,
+   "root_cause_summary": "crm-mirror's read of changes after=1250 failed with 503, but it still saved checkpoint 1300. The next read started at 1300, so changes 1251-1300 were never mirrored.",
+   "cited_request_ids": [
+    "req_029",
+    "req_030",
+    "req_040",
+    "req_083"
+   ],
+   "affected_entity_ids": [
+    "cus_9173",
+    "cus_8807",
+    "cus_3935"
+   ],
+   "recommended_actions": [
+    "refetch_failed_page: fetch GET /v1/changes?after=1250&limit=50 again to fill changes 1251-1300",
+    "checkpoint_cursor_on_success: save the cursor only after the page has loaded and been applied"
+   ],
+   "replay_safe": true,
+   "reasoning": "req_029 returned 503 and req_030 advanced the checkpoint to 1300 one second later. req_040 then read from 1301, and the audit in req_083 reports exactly 1251-1300 missing. The only dead-letter item is that page read, with 0 mutations applied, and customers-api was answering again by req_040, so replaying it should succeed. Considered oauth_token_expired because of the crm-sync 401s (req_052, req_053), but the token was refreshed at once and both pages loaded on retry. The shipping 502s also recovered."
+  },
+  "hard-timezone-ledger-day-low": {
+   "fault_type": "timezone_offset_bug",
+   "confidence": 0.97,
+   "root_cause_summary": "The ledger computes its day boundary in America/Chicago while payouts are timestamped in UTC. Four payouts just after 00:00 UTC on 2026-10-05 were booked to 2026-10-04 and are missing from the 10-05 ledger day.",
+   "cited_request_ids": [
+    "req_004",
+    "req_007",
+    "req_009",
+    "req_011",
+    "req_020",
+    "req_022"
+   ],
+   "affected_entity_ids": [
+    "ord_6234",
+    "ord_5196",
+    "ord_2852",
+    "ord_8494"
+   ],
+   "recommended_actions": [
+    "normalize_timestamps_utc: compute the ledger day in UTC",
+    "backfill_dropped_events: move the four payouts to ledger day 2026-10-05 without booking them twice"
+   ],
+   "replay_safe": true,
+   "reasoning": "All four payouts occurred between 00:03 and 00:06 UTC on 10-05 but came back with ledger_day 2026-10-04. req_020 shows 4 sent and 0 booked for 10-05, and req_022 shows the clock set to America/Chicago. Considered benign_noise_false_alarm because every webhook returned 200, but the ledger day is wrong. The postcode 422s were corrected by the user, so schema_drift_missing_field does not apply. The dead-letter queue is empty, so there is nothing unsafe to replay."
+  },
+  "hard-timezone-cutoff-medium": {
+   "fault_type": "timezone_offset_bug",
+   "confidence": 0.95,
+   "root_cause_summary": "The same-day cutoff for warehouse osl-1 is 18:00 UTC, but dispatch-api evaluates it as 18:00+09:00, which is 09:00 UTC. From 09:00 UTC it rejected same-day requests as past_cutoff, nine hours too early.",
+   "cited_request_ids": [
+    "req_020",
+    "req_024",
+    "req_030",
+    "req_035",
+    "req_039"
+   ],
+   "affected_entity_ids": [
+    "ord_9163",
+    "ord_7948",
+    "ord_9803",
+    "ord_2353"
+   ],
+   "recommended_actions": [
+    "normalize_timestamps_utc: compute the osl-1 cutoff on the warehouse's configured UTC clock instead of +09:00",
+    "backfill_dropped_events: after the fix is confirmed, resubmit the four wrongly rejected same-day requests before the real 18:00 UTC cutoff"
+   ],
+   "replay_safe": false,
+   "reasoning": "Requests at 08:58 and 08:59 UTC were accepted and every one from 09:00:10 was rejected with cutoff 2026-10-27T18:00:00+09:00. The warehouse record (req_039) says same_day_cutoff 18:00 with cutoff_clock UTC. I considered benign_noise_false_alarm, on the reading that the 409s are legitimate late requests, but the warehouse record contradicts that. The margin report 504s and the tracking 502 recovered on retry. No mutations were applied, but no fix appears in the log, so a replay now would be rejected again."
+  },
+  "hard-poison-cut-short-high": {
+   "fault_type": "poison_pill_payload",
+   "confidence": 0.95,
+   "root_cause_summary": "The order.picked event evt_hk4sjyg4u2 has a truncated JSON body. It crashes the pick-list-consumer worker on each of four attempts, and the worker restarts at the same offset 88121. The committed offset stays at 88120, so the valid order.packed events behind it are refused with 503 lagging.",
+   "cited_request_ids": [
+    "req_026",
+    "req_032",
+    "req_034",
+    "req_038",
+    "req_039",
+    "req_042",
+    "req_043"
+   ],
+   "affected_entity_ids": [
+    "ord_6634",
+    "ord_3755",
+    "ord_5903",
+    "ord_3159"
+   ],
+   "recommended_actions": [
+    "quarantine_poison_message: move evt_hk4sjyg4u2 aside and advance past offset 88121 so the consumer can continue",
+    "validate_payload_before_enqueue: reject unparseable JSON before it reaches the queue"
+   ],
+   "replay_safe": false,
+   "reasoning": "The request body is a string that ends in the middle of the occurred_at value, with no closing quote or braces, and the worker exits with code 1 each time. I considered downstream_timeout_cascade because the later events fail due to a blocked consumer, but the responses are fast and the block sits at one offset held by one malformed message. The crm-sync 401s refreshed and recovered. replay_safe is false because dlq_001 is malformed and the log does not show the consumer moving past the offset."
+  },
+  "hard-poison-wrong-encoding-low": {
+   "fault_type": "poison_pill_payload",
+   "confidence": 0.96,
+   "root_cause_summary": "Invoice print event evt_36nj5vgbj1 contains a byte that is not valid UTF-8 (0xED in the name 'Garc\\xeda'). It crashed the invoice-printer container on all four attempts, and the paused queue then blocked three later events.",
+   "cited_request_ids": [
+    "req_006",
+    "req_007",
+    "req_009",
+    "req_010",
+    "req_012",
+    "req_013",
+    "req_014"
+   ],
+   "affected_entity_ids": [
+    "ord_6738",
+    "ord_4421",
+    "ord_6491",
+    "ord_4868"
+   ],
+   "recommended_actions": [
+    "quarantine_poison_message: take evt_36nj5vgbj1 out of the queue so the waiting events can proceed",
+    "validate_payload_before_enqueue: reject or re-encode payloads that are not valid UTF-8"
+   ],
+   "replay_safe": false,
+   "reasoning": "The same event restarted the container with signal 6 on every attempt, and the next three events got 503 paused, waiting_for evt_36nj5vgbj1. The log does not name the parser error, so the bad byte is inferred from the raw body. Considered downstream_timeout_cascade because of the 502s and 503s, but the responses were fast and the blocked events name the message they wait for. Considered rate_limit_storm_429, but report-exporter waited out each Retry-After and recovered. The dead-letter queue still holds the malformed message, so a full replay would crash the consumer again."
+  },
+  "hard-benign-rolling-deploy-medium": {
+   "fault_type": "benign_noise_false_alarm",
+   "confidence": 0.95,
+   "root_cause_summary": "No incident. Three small groups of errors each recovered on their own: crm-sync got two 401s, refreshed its token and succeeded; two shipment calls hit a pod that was shutting down during a rolling deploy and succeeded one second later; report-exporter got three 429s, waited the 20 s Retry-After each time and succeeded.",
+   "cited_request_ids": [
+    "req_009",
+    "req_010",
+    "req_011",
+    "req_012",
+    "req_013",
+    "req_027",
+    "req_029",
+    "req_030",
+    "req_032",
+    "req_033",
+    "req_037",
+    "req_040",
+    "req_042",
+    "req_043",
+    "req_044",
+    "req_048"
+   ],
+   "affected_entity_ids": [],
+   "recommended_actions": [
+    "monitor_only_no_action: every anomaly recovered within one retry and nothing was left failed or queued"
+   ],
+   "replay_safe": true,
+   "reasoning": "Considered oauth_token_expired: the 401s stopped within a second, after the refresh in req_011. Considered rate_limit_storm_429: the exporter waited 21 s after each 429 (Retry-After 20) and each part loaded on attempt 2, so it did back off. Considered downstream_timeout_cascade: the two 503s were fast pod_shutting_down replies during the rolling deploy in req_027, and both orders got their shipment on attempt 2. The two 404s and the 422 are one-off client errors. The dead-letter queue is empty, so replay is trivially safe. The cited requests are the recovered anomalies that support this conclusion, not the parts of a fault."
+  },
+  "hard-benign-contract-tests-high": {
+   "fault_type": "benign_noise_false_alarm",
+   "confidence": 0.97,
+   "root_cause_summary": "There is no incident. The 401 and 422 webhook responses are deliberate negative checks by a contract-test suite against billing-sandbox, and all five checks passed as expected.",
+   "cited_request_ids": [
+    "req_037",
+    "req_038",
+    "req_039",
+    "req_040",
+    "req_041",
+    "req_042"
+   ],
+   "affected_entity_ids": [],
+   "recommended_actions": [
+    "monitor_only_no_action: the failures were expected test results and production traffic is healthy"
+   ],
+   "replay_safe": true,
+   "reasoning": "Each test request states an expect_status that matches the returned status, and req_042 records 5 of 5 as expected. The remaining anomalies are one-off 404s and invalid postal codes. Considered webhook_signature_mismatch (req_037, req_038) and schema_drift_missing_field (req_039, req_040), but these are sandbox tests with intentionally bad input. ord_2413 and inv_8825 are test fixtures, so no entity is listed as affected. The dead-letter queue is empty."
+  },
+  "hard-unknown-certificate-low": {
+   "fault_type": "unknown",
+   "confidence": 0.9,
+   "root_cause_summary": "The TLS server certificate for carrier.example expired at 10:08:15. Every label request through carrier-gateway after that failed with 502 upstream_unreachable and an x509 not valid after error. An expired certificate is not one of the listed fault types.",
+   "cited_request_ids": [
+    "req_011",
+    "req_013",
+    "req_014",
+    "req_015"
+   ],
+   "affected_entity_ids": [
+    "ord_3993",
+    "ord_6163",
+    "ord_7603",
+    "ord_2145"
+   ],
+   "recommended_actions": [
+    "monitor_only_no_action: no listed action renews a certificate; hold the queue and escalate to the carrier to renew the carrier.example certificate, without turning off certificate checks, then replay the four label requests"
+   ],
+   "replay_safe": false,
+   "reasoning": "Labels succeeded at 10:07:10 and 10:07:45, and all four requests after 10:08:15 failed with the same certificate error. I considered oauth_token_expired because something expired and the log contains 401s, but those 401s belong to crm-sync, which refreshed its token and recovered within a second, and the label failures are TLS errors. I also considered downstream_timeout_cascade, but the failures are immediate (30 to 147 ms), not timeouts. No mutations were applied, but the log does not show a renewed certificate, so a replay now would fail again."
+  },
+  "hard-unknown-disk-full-medium": {
+   "fault_type": "unknown",
+   "confidence": 0.94,
+   "root_cause_summary": "The label-renderer's /var/spool volume is full, so every label render from 17:35:30 on failed with 'No space left on device'. No listed fault type covers disk exhaustion.",
+   "cited_request_ids": [
+    "req_018",
+    "req_021",
+    "req_026",
+    "req_029",
+    "req_039"
+   ],
+   "affected_entity_ids": [
+    "ord_7564",
+    "ord_1546",
+    "ord_5886",
+    "ord_2555"
+   ],
+   "recommended_actions": [
+    "add_circuit_breaker: stop sending renders while the label-renderer cannot write; an operator must free or extend /var/spool, which no listed action covers",
+    "replay_with_idempotency_keys: resend the four failed labels only after free space is confirmed"
+   ],
+   "replay_safe": false,
+   "reasoning": "Two renders succeeded, then four failed with the same Errno 28, and req_039 shows the mount at 100 percent with 0 bytes free. Considered downstream_timeout_cascade because a dependency is failing, but the calls failed in about 200 ms and nothing timed out or waited on a lock. Considered poison_pill_payload, but the failures span different orders and come from the disk, not the content. The disk was still full at the last check, so a replay now would fail."
+  },
+  "hard-unknown-tax-setting-high": {
+   "fault_type": "unknown",
+   "confidence": 0.88,
+   "root_cause_summary": "At 15:04:10 the DE tax rate was changed from 19 to 190 percent in pricing-console (req_033), most likely a data entry error. Every DE invoice created afterwards was charged tax of 190 percent of the net amount. This is a wrong configuration value, which none of the listed fault types describes.",
+   "cited_request_ids": [
+    "req_033",
+    "req_036",
+    "req_047",
+    "req_058",
+    "req_079"
+   ],
+   "affected_entity_ids": [
+    "inv_9859",
+    "inv_9628",
+    "inv_8470",
+    "ord_7088",
+    "ord_3735",
+    "ord_5387"
+   ],
+   "recommended_actions": [
+    "monitor_only_no_action: no listed action corrects a wrong tax rate; escalate to the billing owner to set DE back to 19 percent and correct the three over-taxed invoices"
+   ],
+   "replay_safe": true,
+   "reasoning": "Before the change, DE invoices had 19 percent tax (6600 net, 1254 tax; 7300 net, 1387 tax). After it, tax is 190 percent (5500 net, 10450 tax; 6100 net, 11590 tax; 6800 net, 12920 tax), and a customer ticket on inv_9859 says tax is higher than the price. All calls returned success. I considered benign_noise_false_alarm because the only errors (margin report lock timeouts, tracking 502s, 404s, 422s) are isolated or recovered on retry, but the wrong invoices are a lasting effect. I also considered downstream_timeout_cascade for the two margin report 504s, but both succeeded on the second attempt. The dead-letter queue is empty, so replay is trivially safe."
+  },
+  "hard-unknown-permission-low": {
+   "fault_type": "unknown",
+   "confidence": 0.9,
+   "root_cause_summary": "At 13:18:50 an admin removed the refunds.write permission from the returns-worker role (req_009). Every refund the worker attempted after that failed with 403 forbidden, needs refunds.write. This is a permission (authorization) change, which none of the listed fault types describes.",
+   "cited_request_ids": [
+    "req_009",
+    "req_011",
+    "req_013",
+    "req_014",
+    "req_015",
+    "req_016"
+   ],
+   "affected_entity_ids": [
+    "inv_2180",
+    "inv_4090",
+    "inv_9140",
+    "inv_8616"
+   ],
+   "recommended_actions": [
+    "monitor_only_no_action: no listed action restores a removed permission; hold the queue and escalate to the IAM owner to confirm whether the removal was intended and, if not, restore refunds.write on returns-worker before replaying the four refunds"
+   ],
+   "replay_safe": false,
+   "reasoning": "Refunds succeeded at 13:17:35 and 13:18:23, the permission was deleted at 13:18:50, and all four later refunds returned 403. I considered oauth_token_expired, but the status is 403 rather than 401, the error names a missing permission, and a fresh token issued at 13:20:20 (req_014) has scope refunds.read orders.read only and did not help. The report-exporter 429s each waited for Retry-After and succeeded, so they are not a rate limit storm. No mutations were applied, but the log never shows the permission restored, so a replay now would fail again."
+  },
+  "hard-unknown-wrong-host-medium": {
+   "fault_type": "unknown",
+   "confidence": 0.92,
+   "root_cause_summary": "A configuration change pointed orders-api's WAREHOUSE_URL at the staging warehouse. Later pick lists were created in staging with 201 responses and are missing from production. No listed fault type covers this misconfiguration.",
+   "cited_request_ids": [
+    "req_011",
+    "req_013",
+    "req_016",
+    "req_019",
+    "req_038"
+   ],
+   "affected_entity_ids": [
+    "ord_8490",
+    "ord_2840",
+    "ord_8911"
+   ],
+   "recommended_actions": [
+    "rollback_deployment: restore WAREHOUSE_URL to the previous production value",
+    "backfill_dropped_events: create the missing production pick lists for the three orders after the setting is restored"
+   ],
+   "replay_safe": true,
+   "reasoning": "Before req_011, pick lists went to production (req_004, req_008). After it, all three went to warehouse-staging, and req_038 confirms production has no pick list for ord_8490. This is a wrong-environment setting, so none of the specific types fits. Considered benign_noise_false_alarm because no request in the group failed, but the orders have lost their production pick lists and nothing shows a recovery. The upload JSON error (req_025) was corrected, so poison_pill_payload does not apply. replay_safe is true only because the queue is empty; the fault itself is still active."
+  }
+ }
+}

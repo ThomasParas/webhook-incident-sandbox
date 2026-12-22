@@ -19,7 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.config import get_settings
 from app.db import eval_run_lock
-from app.evals.dataset import EvalCase, build_dataset, dataset_hash
+from app.evals.dataset import TIERS, EvalCase, Tier, build_dataset, dataset_hash, tier_of
 from app.evals.graders import grade, judge_summary
 from app.evals.report import CaseRecord, Summary, summarize, to_markdown
 from app.llm.base import LLMProvider, LLMRequest, ProviderError
@@ -66,13 +66,13 @@ def _case_ceiling(model: str, request: LLMRequest, judge: bool) -> float | None:
 
 
 def estimate_cost(provider: str, model: str | None, prompt: str, *, judge: bool = False,
-                  limit: int | None = None) -> CostEstimate:
+                  limit: int | None = None, tier: Tier = "standard") -> CostEstimate:
     """Project the cost of a run without calling the provider. Works with no API key set."""
     info = next((p for p in list_providers() if p.name == provider), None)
     if info is None:
         raise ProviderNotConfigured(f"Unknown provider {provider!r}.")
     model = model or info.default_model
-    requests = [_request(c, prompt) for c in build_dataset()[:limit]]
+    requests = [_request(c, prompt) for c in build_dataset(tier)[:limit]]
     n = len(requests)
     tokens_in = sum(map(_estimate_tokens, requests)) + (n * JUDGE_INPUT_TOKENS if judge else 0)
     tokens_out = n * (TYPICAL_OUTPUT_TOKENS + (JUDGE_OUTPUT_TOKENS if judge else 0))
@@ -93,7 +93,7 @@ def _failed_call_cost(provider: LLMProvider, exc: ProviderError) -> float | None
 async def _run_case(case: EvalCase, request: LLMRequest, provider: LLMProvider, judge: bool) -> CaseRecord:
     truth = case.run.ground_truth
     common: dict[str, Any] = {
-        "case_id": case.case_id, "fault_type": truth.fault_type.value, "seed": case.run.seed,
+        "case_id": case.case_id, "fault_type": str(truth.fault_type), "seed": case.run.seed,
         "noise": case.run.noise.value, "ground_truth": truth, "system_prompt": request.system,
         "user_prompt": request.user,
     }
@@ -152,9 +152,9 @@ async def evaluate(cases: Sequence[EvalCase], provider: LLMProvider, prompt: str
 
 
 async def create_eval_run(session: AsyncSession, provider: LLMProvider, prompt: str, *, judge: bool,
-                          max_cost_usd: float | None, case_count: int) -> EvalRun:
+                          max_cost_usd: float | None, case_count: int, tier: Tier = "standard") -> EvalRun:
     run = EvalRun(provider=provider.name, model=provider.model, prompt_version=prompt, judge=judge,
-                  dataset_hash=dataset_hash(), case_count=case_count, max_cost_usd=max_cost_usd)
+                  dataset_hash=dataset_hash(tier), case_count=case_count, max_cost_usd=max_cost_usd)
     session.add(run)
     await session.commit()
     return run
@@ -162,7 +162,9 @@ async def create_eval_run(session: AsyncSession, provider: LLMProvider, prompt: 
 
 async def execute_eval_run(sessions: async_sessionmaker[AsyncSession], run_id: str, provider: LLMProvider,
                            *, limit: int | None = None) -> list[CaseRecord]:
-    """Run the suite for an existing row. Each case is saved as it finishes, so partial results survive."""
+    """Run the suite for an existing row. Each case is saved as it finishes, so partial results survive.
+
+    The row's dataset hash decides which cases run, so a run can never be labelled with the wrong tier."""
     records: list[CaseRecord] = []
     async with eval_run_lock(run_id), sessions() as session:
         run = await session.get_one(EvalRun, run_id)
@@ -170,7 +172,10 @@ async def execute_eval_run(sessions: async_sessionmaker[AsyncSession], run_id: s
         run.status, run.error = "running", None
         await session.commit()
         try:
-            async for record in evaluate(build_dataset()[:limit], provider, run.prompt_version,
+            tier = tier_of(run.dataset_hash)
+            if tier is None:
+                raise ValueError(f"No dataset has the hash {run.dataset_hash}.")
+            async for record in evaluate(build_dataset(tier)[:limit], provider, run.prompt_version,
                                          judge=run.judge, max_cost_usd=run.max_cost_usd):
                 records.append(record)
                 session.add(EvalCaseResult(eval_run_id=run_id, **record.model_dump(mode="json")))
@@ -193,6 +198,7 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser.add_argument("--prompt", choices=list(PROMPTS), default="v2_grounded")
     parser.add_argument("--provider", choices=[p.name for p in list_providers()], default=get_settings().llm_provider)
     parser.add_argument("--model", help="override the provider's default model")
+    parser.add_argument("--tier", choices=TIERS, default="standard", help="which dataset to run")
     parser.add_argument("--judge", action="store_true", help="also score summaries with an LLM judge")
     parser.add_argument("--limit", type=int, help="run only the first N cases")
     parser.add_argument("--max-cost", type=float, metavar="USD", help="cost cap, required for paid providers")
@@ -204,7 +210,7 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
 
 async def _run_cli(args: argparse.Namespace, provider: LLMProvider) -> tuple[dict[str, Any], list[CaseRecord]]:
     meta: dict[str, Any] = {"provider": provider.name, "model": provider.model, "prompt_version": args.prompt,
-                            "dataset_hash": dataset_hash(), "status": "completed"}
+                            "tier": args.tier, "dataset_hash": dataset_hash(args.tier), "status": "completed"}
     if not args.no_db:
         from app.db import get_engine, get_sessionmaker, init_db
 
@@ -216,7 +222,7 @@ async def _run_cli(args: argparse.Namespace, provider: LLMProvider) -> tuple[dic
             async with get_sessionmaker()() as session:
                 run = await create_eval_run(session, provider, args.prompt, judge=args.judge,
                                             max_cost_usd=args.max_cost,
-                                            case_count=len(build_dataset()[: args.limit]))
+                                            case_count=len(build_dataset(args.tier)[: args.limit]), tier=args.tier)
             records = await execute_eval_run(get_sessionmaker(), run.id, provider, limit=args.limit)
             async with get_sessionmaker()() as session:
                 stored = await session.get_one(EvalRun, run.id)
@@ -227,7 +233,7 @@ async def _run_cli(args: argparse.Namespace, provider: LLMProvider) -> tuple[dic
             return meta, records
     records = []
     try:
-        async for record in evaluate(build_dataset()[: args.limit], provider, args.prompt, judge=args.judge,
+        async for record in evaluate(build_dataset(args.tier)[: args.limit], provider, args.prompt, judge=args.judge,
                                      max_cost_usd=args.max_cost):
             records.append(record)
     except BudgetExceeded as exc:
@@ -242,9 +248,10 @@ def _money(value: float | None) -> str:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parse_args(argv)
-    estimate = estimate_cost(args.provider, args.model, args.prompt, judge=args.judge, limit=args.limit)
+    estimate = estimate_cost(args.provider, args.model, args.prompt, judge=args.judge, limit=args.limit,
+                             tier=args.tier)
     if args.dry_run or (estimate.paid and args.max_cost is None):
-        print(f"{estimate.cases} cases on {estimate.provider}/{estimate.model}, about "
+        print(f"{estimate.cases} {args.tier} cases on {estimate.provider}/{estimate.model}, about "
               f"{estimate.input_tokens:,} input tokens.\nProjected cost: {_money(estimate.projected_usd)}. "
               f"Upper bound: {_money(estimate.worst_case_usd)}.")
         if args.dry_run:
