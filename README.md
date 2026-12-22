@@ -1,0 +1,110 @@
+# Webhook incident sandbox
+
+Inject a realistic webhook or API failure, trace it, replay the dead letters safely, and have an LLM diagnose it. Every incident comes with a known answer, so the diagnosis can be graded.
+
+All traffic is synthetic. With no configuration, everything runs offline on a mock provider.
+
+## Run it
+
+```bash
+docker compose up --build
+```
+
+Open <http://localhost:5180>. The API is at <http://localhost:8010>, with docs at `/docs`. Postgres is on port 5442. All ports are bound to localhost because the app has no login. To change them, copy `.env.example` to `.env`.
+
+To develop with live reload (needs `uv` and Node 24), stop the containers first, then:
+
+```bash
+./scripts/dev.sh
+```
+
+To run every check (lint, types, tests, builds):
+
+```bash
+./scripts/check.sh
+```
+
+The backend tests use a separate database, `sandbox_test`, which they drop and recreate each time.
+
+## What is in it
+
+| Page | What it does |
+| --- | --- |
+| Incident Lab | Injects one of 12 scenarios at a chosen noise level and plays the traffic back |
+| Trace Inspector | Searches requests by status, endpoint, entity ID or request ID, with headers, bodies, spans, errors and a JSON diff |
+| DLQ Replay | Dry-runs dead letters, then replays them with idempotency enforced |
+| AI Triage | Runs a model on the trace log and compares its answer with the ground truth |
+| Eval Dashboard | Grades 24 cases per run and compares any two runs |
+
+The scenarios are duplicate webhooks, out-of-order events, an expired OAuth token, a rate-limit storm, a signature mismatch, schema drift, a partial batch failure, a timeout cascade, a stale pagination cursor, a timezone bug, a poison-pill payload, and a false alarm with no incident at all.
+
+## How it works
+
+```
+backend/app/
+  simulator/   seeded traffic generator, receiver rules, dead-letter replay
+  llm/         prompts, output schema, providers, prices
+  evals/       dataset, graders, reports, CLI runner
+  routers/     HTTP API
+frontend/src/  React pages, shared components, typed API client
+```
+
+- **Same seed, same incident.** A scenario, noise level and seed always give the same traffic and the same ground truth.
+- **One function decides every delivery.** `simulator/receiver.py` is used by the original traffic, the dry run and the real replay, so a dry run cannot disagree with the receiver.
+- **Replays apply once.** A replay locks the run, and a unique constraint on the idempotency key backs that up. Two replays at the same moment still apply each change once.
+- **Tables are created at startup.** There are no migrations. After changing a model, reset with `docker compose down -v`, which deletes all stored runs.
+
+## Use a real model
+
+Copy `.env.example` to `.env`, add a key, and restart. Compose and the CLI both read that file.
+
+| Provider | Key | Default model |
+| --- | --- | --- |
+| `anthropic` | `ANTHROPIC_API_KEY` | `claude-opus-5-6` |
+| `openai` | `OPENAI_API_KEY` | `gpt-4o-mini` |
+| `gemini` | `GEMINI_API_KEY` | `gemini-3.8-flash` (you must set its price) |
+| `ollama` | none | `llama3.1` |
+
+Claude Opus 5.6 requires 30-day data retention on your Anthropic account. If its safety system declines a request, the API may answer with a fallback model.
+
+Paid evals need a cost cap. Before each case, the runner checks that the worst-case cost still fits under the cap and stops if it does not. A model with no known price is refused. Set `LLM_PRICE_INPUT_PER_MTOK` and `LLM_PRICE_OUTPUT_PER_MTOK` to use one. Built-in prices are in `backend/app/llm/pricing.py`; check them against your provider before relying on the cap.
+
+## Evals from the command line
+
+Run these from `backend/`, with Postgres up.
+
+```bash
+uv run python -m app.evals.runner --prompt v1_naive --provider mock
+```
+
+```bash
+uv run python -m app.evals.runner --prompt v2_grounded --provider mock --out report.md
+```
+
+See the projected cost of a paid run without making a call:
+
+```bash
+uv run python -m app.evals.runner --provider anthropic --dry-run
+```
+
+Then measure a small slice before running everything:
+
+```bash
+uv run python -m app.evals.runner --provider anthropic --limit 3 --max-cost 2
+```
+
+### Grading
+
+A case passes when all of these hold:
+
+- the output matches the schema without repair
+- the fault type is right
+- every cited request ID exists in the log
+- the advice is safe for that fault
+- citation F1 against the critical requests is at least 0.5
+
+Refusals, cut-off answers and unparseable answers count as failures. Network, login and rate-limit errors are left out of the scores and reported separately. The optional LLM judge scores the written summary and never affects pass or fail.
+
+### The mock provider is a simulation
+
+The mock provider diagnoses incidents by rules, using only the prompt text, then adds seeded mistakes. `v1_naive` gets more of them than `v2_grounded`. Its scores show that the harness works. They say nothing about a real model or about which prompt is better.

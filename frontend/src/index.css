@@ -1,0 +1,53 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Barlow", sans-serif;
+  --font-display: "Barlow Condensed", sans-serif;
+  --font-mono: "Spline Sans Mono Variable", monospace;
+
+  --color-floor: #d8dddb; /* page */
+  --color-label: #ffffff; /* label stock */
+  --color-tint: #eef1f0;
+  --color-ink: #121513;
+  --color-muted: #55605b;
+  --color-rule: #bcc5c1;
+  /* Status colors. Checked for color-blind separation; always paired with text. */
+  --color-ok: #0f7a5a;
+  --color-warn: #c98a00;
+  --color-warn-text: #805600;
+  --color-bad: #d03b1f;
+  --color-bad-text: #b02d14;
+  --color-focus: #1d5fd1;
+}
+
+@layer base {
+  html { color-scheme: light; }
+  body { @apply bg-floor text-ink font-sans antialiased; font-size: 15px; }
+  h1, h2, h3 { @apply font-display font-bold; text-wrap: balance; }
+  button, [role="button"], summary, select, label:has(input) { cursor: pointer; }
+  button:disabled { cursor: not-allowed; }
+  :focus-visible { outline: 3px solid var(--color-focus); outline-offset: 2px; }
+  table { font-variant-numeric: tabular-nums; }
+  dialog::backdrop { background: rgb(18 21 19 / 0.55); }
+}
+
+@layer components {
+  .field { @apply bg-label border-2 border-ink h-10 px-2.5 text-[15px]; }
+  .th { @apply px-3 py-2 text-left text-sm font-semibold text-muted whitespace-nowrap; }
+  .td { @apply px-3 py-2 align-top; }
+}
+
+@keyframes feed-in { from { opacity: 0; transform: translateY(-6px); } }
+.feed-in { animation: feed-in 160ms ease-out; }
+
+@media (prefers-reduced-motion: reduce) {
+  *, ::before, ::after { animation: none !important; transition: none !important; }
+}
+
+/* Screen-reader-only labels and inputs are absolutely positioned. Without a positioned scroll container
+   they escape it and add blank scrolling space to the page. */
+@layer base {
+  :where([class*="overflow-auto"], [class*="overflow-x-auto"], [class*="overflow-y-auto"]) {
+    position: relative;
+  }
+}
