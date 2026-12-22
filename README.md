@@ -1,5 +1,7 @@
 # Webhook incident sandbox
 
+[![CI](https://github.com/ThomasParas/webhook-incident-sandbox/actions/workflows/ci.yml/badge.svg)](https://github.com/ThomasParas/webhook-incident-sandbox/actions/workflows/ci.yml)
+
 Inject a realistic webhook or API failure, trace it, replay the dead letters safely, and have an LLM diagnose it. Every incident comes with a known answer, so the diagnosis can be graded.
 
 All traffic is synthetic. With no configuration, everything runs offline on a mock provider.
@@ -25,6 +27,8 @@ To run every check (lint, types, tests, builds):
 ```
 
 The backend tests use a separate database, `sandbox_test`, which they drop and recreate each time.
+
+GitHub Actions runs the same checks on every pull request and every push to `main`, and also starts the built images. It uses only the mock provider, so it needs no keys.
 
 ## What is in it
 
